@@ -1,11 +1,16 @@
 #include "ledger.h"
 
+#include <openssl/crypto.h>
+
 #include <algorithm>
 #include <cstdio>
+#include <set>
 #include <fstream>
+#include <chrono>
 #include <sstream>
 
 #include "crypto.h"
+#include "zk.h"
 
 using nlohmann::json;
 
@@ -65,7 +70,8 @@ BlockRow Ledger::tip() {
 }
 
 static const char* kTxSelect =
-    "SELECT t.tx_id, t.canonical, t.signature, t.comment, t.work_item_id, a.public_key_spki, a.name "
+    "SELECT t.tx_id, t.canonical, t.signature, t.comment, t.work_item_id, a.public_key_spki, a.name, "
+    "coalesce(a.zk_r, '') AS zk_r, coalesce(a.zk_s, '') AS zk_s, coalesce(a.zk_context, '') AS zk_context "
     "FROM transactions t JOIN auditors a ON a.id = t.auditor_id ";
 
 static TxRow tx_from_result(const Result& r, int i) {
@@ -77,6 +83,9 @@ static TxRow tx_from_result(const Result& r, int i) {
     t.work_item_id = r.i64(i, "work_item_id");
     t.auditor_spki = r.str(i, "public_key_spki");
     t.auditor_name = r.str(i, "name");
+    t.auditor_zk_R = r.str(i, "zk_r");
+    t.auditor_zk_s = r.str(i, "zk_s");
+    t.auditor_zk_context = r.str(i, "zk_context");
     return t;
 }
 
@@ -96,12 +105,58 @@ std::vector<TxRow> Ledger::block_txs(int64_t height) {
     return out;
 }
 
-static NodeRow node_from_result(const Result& r, int i) {
+Ledger::~Ledger() {
+    std::lock_guard<std::mutex> g(vault_mu_);
+    auto wipe = [](std::string& v) {
+        if (!v.empty()) OPENSSL_cleanse(&v[0], v.size());
+    };
+    wipe(passphrase_);
+    for (auto& [name, pem] : vault_) wipe(pem);
+}
+
+void Ledger::unlock_node_keys(const std::string& passphrase) {
+    auto l = db_.lock();
+    bool legacy = db_.exec("SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND "
+                           "table_name = 'nodes' AND column_name = 'private_key_pem'").rows() > 0;
+    if (legacy) {
+        // Databases created before the key safeguard kept node keys in plaintext: encrypt each one,
+        // then drop the plaintext column so no clear copy remains.
+        Db::Transaction t(db_);
+        Result r = db_.exec("SELECT id, private_key_pem FROM nodes WHERE private_key_enc IS NULL");
+        for (int i = 0; i < r.rows(); ++i)
+            db_.exec("UPDATE nodes SET private_key_enc = $1 WHERE id = $2",
+                     {crypto::seal_secret(r.str(i, "private_key_pem"), passphrase), r.str(i, "id")});
+        db_.exec("ALTER TABLE nodes DROP COLUMN private_key_pem");
+        db_.exec("ALTER TABLE nodes ALTER COLUMN private_key_enc SET NOT NULL");
+        t.commit();
+        // DROP COLUMN only hides the data: rewrite the table so the old plaintext tuples are gone
+        // from the heap (VACUUM cannot run inside a transaction block).
+        db_.exec("VACUUM FULL nodes");
+    }
+    std::map<std::string, std::string> vault;
+    Result r = db_.exec("SELECT name, private_key_enc FROM nodes ORDER BY name");
+    for (int i = 0; i < r.rows(); ++i) {
+        std::string pem;
+        if (!crypto::open_secret(r.str(i, "private_key_enc"), passphrase, pem))
+            throw std::runtime_error("NODE_KEY_PASSPHRASE cannot decrypt the private key of '" + r.str(i, "name") +
+                                     "' (wrong passphrase, or the stored key was altered)");
+        vault[r.str(i, "name")] = std::move(pem);
+    }
+    std::lock_guard<std::mutex> g(vault_mu_);
+    passphrase_ = passphrase;
+    vault_ = std::move(vault);
+}
+
+NodeRow Ledger::node_from_result(const Result& r, int i) {
     NodeRow v;
     v.id = static_cast<int>(r.i64(i, "id"));
     v.name = r.str(i, "name");
     v.public_key_spki = r.str(i, "public_key_spki");
-    v.private_key_pem = r.str(i, "private_key_pem");
+    {
+        std::lock_guard<std::mutex> g(vault_mu_);
+        auto it = vault_.find(v.name);
+        if (it != vault_.end()) v.private_key_pem = it->second;
+    }
     v.stake = r.i64(i, "stake");
     v.active = r.str(i, "active") == "t";
     v.slashed = r.str(i, "slashed") == "t";
@@ -118,9 +173,17 @@ std::vector<NodeRow> Ledger::ensure_nodes(int n, int64_t initial_stake) {
         std::snprintf(name, sizeof(name), "node-%02d", i);
         if (db_.exec("SELECT 1 FROM nodes WHERE name = $1", {name}).rows() == 0) {
             auto kp = crypto::generate_p256();
+            std::string sealed;
+            {
+                std::lock_guard<std::mutex> g(vault_mu_);
+                if (passphrase_.empty()) throw std::runtime_error("node keys are locked (unlock_node_keys not called)");
+                sealed = crypto::seal_secret(kp.private_pem, passphrase_);
+            }
             db_.exec(
-                "INSERT INTO nodes (name, public_key_spki, private_key_pem, stake) VALUES ($1,$2,$3,$4)",
-                {name, kp.public_spki_b64, kp.private_pem, initial_stake});
+                "INSERT INTO nodes (name, public_key_spki, private_key_enc, stake) VALUES ($1,$2,$3,$4)",
+                {name, kp.public_spki_b64, sealed, initial_stake});
+            std::lock_guard<std::mutex> g(vault_mu_);
+            vault_[name] = kp.private_pem;
         }
     }
     Result r = db_.exec("SELECT * FROM nodes ORDER BY name LIMIT $1", {n});
@@ -163,9 +226,17 @@ bool Ledger::adjust_stake(int node_id, int64_t delta, std::string& err) {
         err = "node is slashed and cannot change its stake";
         return false;
     }
-    int64_t new_stake = r.i64(0, "stake") + delta;
+    if (delta > chain::kMaxStake || delta < -chain::kMaxStake) {
+        err = "delta must be between -" + std::to_string(chain::kMaxStake) + " and " + std::to_string(chain::kMaxStake);
+        return false;
+    }
+    int64_t new_stake = r.i64(0, "stake") + delta;  // both bounded by kMaxStake: cannot overflow
     if (new_stake < 0) {
         err = "stake cannot go negative";
+        return false;
+    }
+    if (new_stake > chain::kMaxStake) {
+        err = "stake cannot exceed " + std::to_string(chain::kMaxStake);
         return false;
     }
     db_.exec("UPDATE nodes SET stake = $1 WHERE id = $2", {new_stake, node_id});
@@ -220,26 +291,32 @@ std::vector<VoteRow> Ledger::block_votes(int64_t height) {
 }
 
 std::vector<chain::StakeEntry> Ledger::round_stake_snapshot(int64_t block_height) {
-    Result r = db_.exec("SELECT participants::text AS participants FROM consensus_rounds WHERE block_height = $1",
-                        {block_height});
+    Result r = db_.exec(
+        "SELECT participants::text AS participants FROM consensus_rounds WHERE block_height = $1 AND outcome = 'sealed' "
+        "ORDER BY id LIMIT 1",
+        {block_height});
     std::vector<chain::StakeEntry> out;
     if (r.rows() == 0) return out;
     try {
         json participants = json::parse(r.str(0, "participants"));
         for (const auto& p : participants) {
             chain::StakeEntry e;
-            e.name = p.value("validator", "");
-            e.stake = p.value("stake", 0LL);
+            e.name = p.at("validator").get<std::string>();
+            e.stake = p.at("stake").get<int64_t>();
             out.push_back(e);
         }
-    } catch (...) {
-        // malformed/missing snapshot surfaces as a proposer-selection mismatch in check_block
+    } catch (const std::exception& e) {
+        // An unreadable snapshot must not look like a valid empty one: check_block reports it.
+        out.clear();
+        out.push_back({"<unreadable snapshot: " + std::string(e.what()) + ">", 0});
     }
     return out;
 }
 
 int Ledger::round_attempt(int64_t block_height) {
-    Result r = db_.exec("SELECT attempt FROM consensus_rounds WHERE block_height = $1", {block_height});
+    Result r = db_.exec(
+        "SELECT attempt FROM consensus_rounds WHERE block_height = $1 AND outcome = 'sealed' ORDER BY id LIMIT 1",
+        {block_height});
     if (r.rows() == 0) return 0;
     return static_cast<int>(r.i64(0, "attempt"));
 }
@@ -248,7 +325,8 @@ void Ledger::mature_pow_rewards(int64_t current_height) {
     // Mark matured rewards confirmed and credit each miner's balance in one statement.
     db_.exec(
         "WITH m AS (UPDATE pow_rewards SET confirmed = true, confirmed_at = now() "
-        "           WHERE NOT confirmed AND height + 6 <= $1 RETURNING miner_id, amount) "
+        // confirmed_at IS NULL: a reward is credited at most ONCE, even if its flag is later reset.
+        "           WHERE NOT confirmed AND confirmed_at IS NULL AND height + 6 <= $1 RETURNING miner_id, amount) "
         "UPDATE nodes n SET balance = n.balance + s.total "
         "FROM (SELECT miner_id, SUM(amount) AS total FROM m GROUP BY miner_id) s WHERE n.id = s.miner_id",
         {current_height});
@@ -271,6 +349,20 @@ std::vector<RewardRow> Ledger::rewards() {
     return out;
 }
 
+namespace {
+constexpr int64_t kMaxFutureMs = 5 * 60 * 1000;  // a block may not be timestamped beyond now + 5 min
+int64_t now_ms_ledger() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+bool is_hex64(const std::string& s) {
+    if (s.size() != 64) return false;
+    for (char c : s)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    return true;
+}
+}  // namespace
+
 std::vector<std::string> Ledger::check_block(const BlockRow& b, const std::string& expected_prev,
                                              const std::vector<TxRow>& txs,
                                              const std::map<std::string, std::string>& node_keys,
@@ -279,16 +371,20 @@ std::vector<std::string> Ledger::check_block(const BlockRow& b, const std::strin
     std::vector<std::string> errs;
     const auto& h = b.header;
 
+    // What the proposer/validators signed commits to the PoS round metadata (see chain.h).
+    const std::string snap_root = b.mode == "pos" ? chain::snapshot_root(stake_snapshot) : "";
     std::string recomputed = chain::block_hash(h);
     if (recomputed != b.hash) errs.push_back("block hash mismatch: header hashes to " + recomputed.substr(0, 16) + "...");
 
     if (h.height == 0) {
-        if (!(h.prev_hash == chain::kZeroHash && h.proposer == "genesis")) errs.push_back("invalid genesis block");
+        if (b.hash != chain::block_hash(chain::genesis_header())) errs.push_back("invalid genesis block");
         return errs;
     }
+    if (h.timestamp_ms > now_ms_ledger() + kMaxFutureMs) errs.push_back("block timestamp is in the future");
 
     if (h.prev_hash != expected_prev) errs.push_back("prev_hash does not link to previous block");
 
+    if (b.mode != "pow" && b.mode != "pos") errs.push_back("unknown consensus mode '" + b.mode + "'");
     if (b.mode == "pow") {
         if (h.difficulty_hex_zeros < chain::kMinDifficultyHexZeros)
             errs.push_back("proof-of-work difficulty " + std::to_string(h.difficulty_hex_zeros) + " is below the minimum " +
@@ -306,7 +402,10 @@ std::vector<std::string> Ledger::check_block(const BlockRow& b, const std::strin
             auto vk = node_keys.find(v.validator_name);
             if (vk == node_keys.end()) {
                 errs.push_back("vote from unregistered validator '" + v.validator_name + "'");
-            } else if (!crypto::verify_p256(vk->second, b.hash, v.signature)) {
+            } else if (!crypto::verify_p256(vk->second,
+                                            chain::vote_message(b.hash, v.validator_name, v.stake_at_vote, snap_root,
+                                                                attempt, b.total_stake),
+                                            v.signature)) {
                 errs.push_back("vote signature invalid for '" + v.validator_name + "'");
             }
         }
@@ -317,7 +416,10 @@ std::vector<std::string> Ledger::check_block(const BlockRow& b, const std::strin
     auto pk = node_keys.find(h.proposer);
     if (pk == node_keys.end()) {
         errs.push_back("proposer '" + h.proposer + "' is not a registered node");
-    } else if (!crypto::verify_p256(pk->second, b.hash, b.proposer_signature)) {
+    } else if (!crypto::verify_p256(pk->second,
+                                    b.mode == "pow" ? chain::proposal_message(b.hash, "pow", "", 0, 0)
+                                                    : chain::proposal_message(b.hash, "pos", snap_root, attempt, b.total_stake),
+                                    b.proposer_signature)) {
         errs.push_back("proposer signature invalid");
     }
 
@@ -325,8 +427,14 @@ std::vector<std::string> Ledger::check_block(const BlockRow& b, const std::strin
     if (txs.empty()) errs.push_back("a block must contain at least one transaction");
 
     std::vector<std::string> ids;
+    std::set<std::string> block_tx_ids;
+    std::set<int64_t> block_work_ids;
     for (const auto& t : txs) {
         std::string short_id = t.tx_id.substr(0, 12);
+        // Duplicates would be counted twice (and [a,b,c,c] has the same merkle root as [a,b,c]).
+        if (!block_tx_ids.insert(t.tx_id).second) errs.push_back("tx " + short_id + ": duplicated in this block");
+        if (!block_work_ids.insert(t.work_item_id).second)
+            errs.push_back("tx " + short_id + ": work item approved twice in this block");
         std::string recomputed_id = chain::tx_id(t.canonical, t.signature);
         if (recomputed_id != t.tx_id) errs.push_back("tx " + short_id + ": tx_id does not match its contents");
         ids.push_back(recomputed_id);  // merkle over what the data actually hashes to
@@ -341,8 +449,19 @@ std::vector<std::string> Ledger::check_block(const BlockRow& b, const std::strin
         }
         if (f.auditor_fpr != crypto::fingerprint(t.auditor_spki))
             errs.push_back("tx " + short_id + ": auditor fingerprint mismatch");
+        if (!zk::verify(t.auditor_spki, {t.auditor_zk_R, t.auditor_zk_s}, t.auditor_zk_context))
+            errs.push_back("tx " + short_id + ": auditor '" + t.auditor_name +
+                           "' has no valid zero-knowledge proof of key possession");
         if (f.comment_hash != crypto::sha256_hex(t.comment))
             errs.push_back("tx " + short_id + ": reviewer comment altered");
+        if (f.work_item_id != t.work_item_id)
+            errs.push_back("tx " + short_id + ": stored work item does not match the signed one");
+        if (f.decision != "APPROVED" && f.decision != "REJECTED")
+            errs.push_back("tx " + short_id + ": invalid decision '" + f.decision + "'");
+        if (!is_hex64(f.work_hash) || !is_hex64(f.rules_hash) || !is_hex64(f.comment_hash) || !is_hex64(f.auditor_fpr))
+            errs.push_back("tx " + short_id + ": malformed hash field in the signed payload");
+        if (t.auditor_zk_context.rfind("register|" + t.auditor_name + "|", 0) != 0)
+            errs.push_back("tx " + short_id + ": auditor's ZK proof was made for another identity");
         if (check_artifacts) {
             Result a = db_.exec("SELECT content FROM work_items WHERE id = $1", {f.work_item_id});
             if (a.rows() == 0) {
@@ -362,6 +481,7 @@ void Ledger::commit_block(const BlockRow& b, const std::vector<TxRow>& txs,
     Db::Transaction tx(db_);
     BlockRow prev = tip();
     if (b.header.height != prev.header.height + 1) throw DbError("stale block: height already taken");
+    if (b.header.timestamp_ms < prev.header.timestamp_ms) throw DbError("block rejected: timestamp before its parent's");
     auto errs = check_block(b, prev.hash, txs, node_keys(), stake_snapshot, attempt, votes, false);
     if (!errs.empty()) throw DbError("block rejected: " + errs.front());
 
@@ -379,7 +499,8 @@ void Ledger::commit_block(const BlockRow& b, const std::vector<TxRow>& txs,
             "WHERE tx_id=$3 AND status='mempool'",
             {h.height, static_cast<int>(i), txs[i].tx_id});
         if (u.affected() != 1) throw DbError("transaction " + txs[i].tx_id + " no longer in mempool");
-        db_.exec("UPDATE work_items SET status='on_chain' WHERE id=$1", {txs[i].work_item_id});
+        Result w = db_.exec("UPDATE work_items SET status='on_chain' WHERE id=$1 AND status='signed'", {txs[i].work_item_id});
+        if (w.affected() != 1) throw DbError("work item #" + std::to_string(txs[i].work_item_id) + " is not awaiting the chain");
     }
     for (const auto& v : votes) {
         db_.exec(
@@ -429,10 +550,22 @@ json Ledger::validate_chain(const std::vector<ChainBlock>& chain_blocks,
     json first_bad = nullptr;
     int64_t expected_height = 0;
 
+    std::set<std::string> seen_tx;
+    std::set<int64_t> seen_work;
+    int64_t prev_ts = 0;
     for (const auto& cb : chain_blocks) {
         const BlockRow& b = cb.block;
         auto errs = check_block(b, prev_hash, cb.txs, keys, cb.snapshot, cb.attempt, cb.votes, check_artifacts);
         if (b.header.height != expected_height) errs.push_back("height gap in chain");
+        if (b.header.height > 0 && b.header.timestamp_ms < prev_ts)
+            errs.push_back("block timestamp goes backwards relative to the previous block");
+        prev_ts = b.header.timestamp_ms;
+        // The same approval may appear only once in the whole chain (no double counting).
+        for (const auto& t : cb.txs) {
+            if (!seen_tx.insert(t.tx_id).second) errs.push_back("tx " + t.tx_id.substr(0, 12) + " already in an earlier block");
+            if (!seen_work.insert(t.work_item_id).second)
+                errs.push_back("work item #" + std::to_string(t.work_item_id) + " already approved in an earlier block");
+        }
         // Once a block is broken, every later block inherits a broken history.
         if (errs.empty() && !first_bad.is_null()) errs.push_back("descends from invalid block " + first_bad.dump());
         if (!errs.empty() && first_bad.is_null()) first_bad = b.header.height;
@@ -445,21 +578,51 @@ json Ledger::validate_chain(const std::vector<ChainBlock>& chain_blocks,
 }
 
 json Ledger::verify_chain() {
-    auto l = db_.lock();
-    return validate_chain(export_chain(), node_keys(), true);
+    // Snapshot under the DB lock, then validate WITHOUT holding it: signature, ZK and artifact
+    // checks over a long chain must not stall every other request (artifact reads lock per query).
+    std::vector<ChainBlock> snapshot;
+    std::map<std::string, std::string> keys;
+    {
+        auto l = db_.lock();
+        snapshot = export_chain();
+        keys = node_keys();
+    }
+    return validate_chain(snapshot, keys, true);
 }
 
 std::optional<RewardRow> Ledger::reward(int64_t height) {
-    for (auto& w : rewards())
-        if (w.height == height) return w;
-    return std::nullopt;
+    Result r = db_.exec(
+        "SELECT pr.height, pr.miner_id, n.name AS miner_name, pr.confirmed, pr.amount FROM pow_rewards pr "
+        "JOIN nodes n ON n.id = pr.miner_id WHERE pr.height = $1",
+        {height});
+    if (r.rows() == 0) return std::nullopt;
+    RewardRow w;
+    w.height = r.i64(0, "height");
+    w.miner_id = static_cast<int>(r.i64(0, "miner_id"));
+    w.miner_name = r.str(0, "miner_name");
+    w.confirmed = r.str(0, "confirmed") == "t";
+    w.amount = r.i64(0, "amount");
+    return w;
 }
 
 int64_t Ledger::tip_height() { return tip().header.height; }
 
-void Ledger::lock_bets(const std::map<int, int64_t>& bets) {
-    auto l = db_.lock();
-    for (const auto& [id, amount] : bets) db_.exec("UPDATE nodes SET locked = $1 WHERE id = $2", {amount, id});
+bool Ledger::lock_bets(const std::map<int, int64_t>& bets, std::string& err) {
+    Db::Transaction t(db_);
+    for (const auto& [id, amount] : bets) {
+        Result u = db_.exec(
+            "UPDATE nodes SET locked = $1 WHERE id = $2 AND locked = 0 AND NOT slashed AND $1 > 0 AND stake >= $1",
+            {amount, id});
+        if (u.affected() != 1) {
+            Result n = db_.exec("SELECT name, stake FROM nodes WHERE id = $1", {id});
+            err = n.rows() ? "la apuesta de '" + n.str(0, "name") + "' (" + std::to_string(amount) +
+                                 ") ya no está cubierta por su stake actual (" + n.str(0, "stake") + ")"
+                           : "un nodo de la ronda ya no existe";
+            return false;  // Transaction rolls back: nothing stays locked
+        }
+    }
+    t.commit();
+    return true;
 }
 
 void Ledger::release_all_locks() { db_.exec("UPDATE nodes SET locked = 0"); }

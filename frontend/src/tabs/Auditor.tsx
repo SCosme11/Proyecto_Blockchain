@@ -1,15 +1,66 @@
 import { useEffect, useMemo, useState } from 'react';
-import { api, ApiError, type Decision, type Tx, type WorkItem } from '../api';
-import { b64ToBytes, buildCanonical, generateKeyPair, keyStore, sha256Hex, signCanonical, type Identity } from '../crypto';
+import { api, ApiError, type Decision, type Tx, type WorkItem, type ZkVerdict } from '../api';
+import {
+  b64ToBytes,
+  buildCanonical,
+  generateProtectedKey,
+  keyStore,
+  MIN_PASSWORD_LEN,
+  PBKDF2_ITERATIONS,
+  sha256Hex,
+  signCanonical,
+  unlockForProof,
+  unlockKey,
+  type Identity,
+  type ProofKey,
+} from '../crypto';
+import { proveKnowledge, verifyKnowledge } from '../zk';
 import { Badge, CANONICAL_FIELDS, Canonical, CategoryBadge, ErrorBox, Hash, usePoll } from '../components/ui';
 
-type Integrity = { status: 'idle' } | { status: 'ok' | 'mismatch'; computed: string; preview: string | null };
+// The integrity check is tied to the item (and hash) it was computed for, so a late result for a
+// previously selected item can never unlock signing of another one.
+type Integrity =
+  | { status: 'idle' }
+  | { status: 'ok' | 'mismatch'; itemId: number; workHash: string; computed: string; preview: string | null };
+
+/** Registers `spki` with a fresh zero-knowledge proof of possession of its private key. */
+async function registerWithProof(name: string, spki: string, qHex: string, key: ProofKey) {
+  const { challenge } = await api.zkChallenge();
+  const proof = await proveKnowledge(key.dHex, qHex, `register|${name}|${challenge}`);
+  return api.registerAuditor(name, spki, { R: proof.R, s: proof.s, challenge });
+}
+
+/**
+ * Current auditor id of `me` on THIS node. Ids are not stable (a reset database may give the same
+ * number to someone else), so the lookup is by fingerprint; if the node doesn't know the key (or has
+ * it without a ZK proof) it is registered again, which needs the password to build the proof.
+ */
+async function resolveAuditorId(me: Identity, password: string): Promise<number> {
+  try {
+    const a = await api.auditorByFingerprint(me.fingerprint);
+    if (a.zk_proof) return a.id;
+  } catch (e) {
+    if (!(e instanceof ApiError && e.status === 404)) throw e;
+  }
+  const key = await unlockForProof(me, password);
+  return (await registerWithProof(me.name, me.publicKeySpki, me.publicPointHex, key)).id;
+}
 
 export default function Auditor({ onChange, onGoMempool }: { onChange: () => void; onGoMempool: () => void }) {
   const [identities, setIdentities] = useState<Identity[]>([]);
   const [active, setActive] = useState<string | null>(null);
   const [newName, setNewName] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [newPw2, setNewPw2] = useState('');
+  const [creating, setCreating] = useState(false);
   const [idErr, setIdErr] = useState<unknown>(null);
+
+  // Zero-knowledge identity check
+  const [zkPw, setZkPw] = useState('');
+  const [zkBusy, setZkBusy] = useState(false);
+  const [zkResult, setZkResult] = useState<(ZkVerdict & { tampered: boolean; localCheck: boolean }) | null>(null);
+  const [zkErr, setZkErr] = useState<unknown>(null);
+  const [signPw, setSignPw] = useState('');
 
   const [queue, , reloadQueue] = usePoll(api.reviewQueue, 3000);
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -17,6 +68,7 @@ export default function Auditor({ onChange, onGoMempool }: { onChange: () => voi
   const [decision, setDecision] = useState<Decision>('APPROVED');
   const [comment, setComment] = useState('');
   const [commentHash, setCommentHash] = useState('');
+  const [legacyNotice] = useState(() => keyStore.takeLegacyNotice());
   const [signing, setSigning] = useState(false);
   const [err, setErr] = useState<unknown>(null);
   const [signed, setSigned] = useState<Tx | null>(null);
@@ -32,7 +84,26 @@ export default function Auditor({ onChange, onGoMempool }: { onChange: () => voi
   }, []);
 
   useEffect(() => {
-    sha256Hex(comment).then(setCommentHash);
+    // Switching reviewer: don't show (or reuse) the previous reviewer's password or proof.
+    setZkResult(null);
+    setZkErr(null);
+    setZkPw('');
+    setSignPw('');
+  }, [active]);
+
+  useEffect(() => {
+    let stale = false;
+    sha256Hex(comment).then(
+      (h) => {
+        if (!stale) setCommentHash(h);
+      },
+      () => {
+        /* no WebCrypto: the App shows a banner */
+      },
+    );
+    return () => {
+      stale = true;
+    };
   }, [comment]);
 
   useEffect(() => {
@@ -40,26 +111,72 @@ export default function Auditor({ onChange, onGoMempool }: { onChange: () => voi
     setErr(null);
   }, [selectedId]);
 
+  const remember = async (updated: Identity) => {
+    await keyStore.save(updated);
+    setIdentities((xs) => [...xs.filter((x) => x.fingerprint !== updated.fingerprint), updated]);
+  };
+
+  // Keeps the stored id in sync with what the node says (see resolveAuditorId).
+  const currentId = async (who: Identity, password: string) => {
+    const id = await resolveAuditorId(who, password);
+    if (id !== who.auditorId) await remember({ ...who, auditorId: id });
+    return id;
+  };
+
   const createIdentity = async () => {
     setIdErr(null);
+    setCreating(true);
     try {
-      const { privateKey, spkiB64 } = await generateKeyPair();
-      const reg = await api.registerAuditor(newName.trim(), spkiB64);
+      if (newPw !== newPw2) throw new Error('passwords do not match');
+      const { spkiB64, fingerprint, qHex, wrapped, unlocked } = await generateProtectedKey(newPw);
+      // Persist locally FIRST: if the browser can't store the key, nothing is registered on the node.
       const id: Identity = {
-        auditorId: reg.id,
-        name: reg.name,
-        fingerprint: reg.fingerprint,
+        auditorId: 0,
+        name: newName.trim(),
+        fingerprint,
         publicKeySpki: spkiB64,
-        privateKey,
+        publicPointHex: qHex,
+        wrapped,
         createdAt: Date.now(),
       };
-      await keyStore.save(id);
-      setIdentities((xs) => [...xs, id]);
-      setActive(id.fingerprint);
+      await remember(id);
+      setActive(fingerprint);
+      const reg = await registerWithProof(id.name, spkiB64, qHex, unlocked);
+      if (reg.fingerprint !== fingerprint) throw new Error('the node computed a different fingerprint for this key');
+      await remember({ ...id, auditorId: reg.id, name: reg.name });
       setNewName('');
+      setNewPw('');
+      setNewPw2('');
       onChange();
     } catch (e) {
       setIdErr(e);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  // Proves to the server, with a fresh single-use challenge, that this browser holds the private key
+  // of the selected reviewer, without revealing it. `tamper` sends a proof with a forged s, which
+  // the server must reject (soundness).
+  const proveIdentity = async (tamper: boolean) => {
+    if (!me) return;
+    setZkBusy(true);
+    setZkErr(null);
+    setZkResult(null);
+    try {
+      const key = await unlockForProof(me, zkPw);
+      const auditorId = await currentId(me, zkPw);
+      const { challenge } = await api.zkChallenge();
+      const context = `login|${auditorId}|${challenge}`;
+      const proof = await proveKnowledge(key.dHex, me.publicPointHex, context);
+      const s = tamper ? (BigInt('0x' + proof.s) ^ 1n).toString(16).padStart(64, '0') : proof.s;
+      const localCheck = await verifyKnowledge(me.publicPointHex, { R: proof.R, s }, context);
+      const verdict = await api.proveIdentity(auditorId, { R: proof.R, s, challenge });
+      setZkResult({ ...verdict, tampered: tamper, localCheck });
+    } catch (e) {
+      setZkErr(e);
+    } finally {
+      setZkBusy(false);
     }
   };
 
@@ -73,10 +190,13 @@ export default function Auditor({ onChange, onGoMempool }: { onChange: () => voi
     } catch {
       preview = null; // binary artifact
     }
-    setIntegrity({ status: computed === w.work_hash ? 'ok' : 'mismatch', computed, preview });
+    setIntegrity({ status: computed === w.work_hash ? 'ok' : 'mismatch', itemId: w.id, workHash: w.work_hash, computed, preview });
   };
 
-  const previewCanonical = (w: WorkItem, ts: number | string) =>
+  const verified = !!item && integrity.status === 'ok' && integrity.itemId === item.id && integrity.workHash === item.work_hash;
+  const shownIntegrity = integrity.status !== 'idle' && item && integrity.itemId === item.id ? integrity : null;
+
+  const canonicalFor = (w: WorkItem, cHash: string, ts: number) =>
     buildCanonical({
       workItemId: w.id,
       workHash: w.work_hash,
@@ -84,36 +204,29 @@ export default function Auditor({ onChange, onGoMempool }: { onChange: () => voi
       score: w.score,
       rulesHash: w.rules_hash,
       decision,
-      commentHash,
+      commentHash: cHash,
       auditorFingerprint: me?.fingerprint ?? '<your fingerprint>',
-      timestampMs: ts as number,
+      timestampMs: ts,
     });
+  // Preview only: same fields, with a placeholder where the signing time will go.
+  const previewCanonical = (w: WorkItem) => canonicalFor(w, commentHash, 0).replace(/\|0$/, '|<now>');
 
   const sign = async () => {
-    if (!item || !me) return;
+    if (!item || !me || !verified) return;
     setSigning(true);
     setErr(null);
     try {
+      const key = await unlockKey(me, signPw); // password -> non-extractable signing key, for this one signature
+      const auditorId = await currentId(me, signPw);
       const ts = Date.now();
-      const canonical = previewCanonical(item, ts);
-      const signature = await signCanonical(me.privateKey, canonical);
-      const body = { work_item_id: item.id, auditor_id: me.auditorId, decision, comment, timestamp_ms: ts, signature, canonical };
-      let tx;
-      try {
-        tx = await api.submitTx(body);
-      } catch (e) {
-        // Fresh database but a key already in this browser: re-register the same public key and retry.
-        // The fingerprint (what was signed) is unchanged, so the signature stays valid.
-        if (!(e instanceof ApiError && e.message === 'auditor not registered')) throw e;
-        const reg = await api.registerAuditor(me.name, me.publicKeySpki);
-        const updated = { ...me, auditorId: reg.id };
-        await keyStore.save(updated);
-        setIdentities((xs) => xs.map((x) => (x.fingerprint === me.fingerprint ? updated : x)));
-        tx = await api.submitTx({ ...body, auditor_id: reg.id });
-      }
+      // Hash the comment that is actually submitted (the preview hash may lag a keystroke behind).
+      const canonical = canonicalFor(item, await sha256Hex(comment), ts);
+      const signature = await signCanonical(key.signingKey, canonical);
+      const tx = await api.submitTx({ work_item_id: item.id, auditor_id: auditorId, decision, comment, timestamp_ms: ts, signature, canonical });
       setSigned(tx);
       setSelectedId(null);
       setComment('');
+      setSignPw('');
       reloadQueue();
       onChange();
     } catch (e) {
@@ -128,9 +241,16 @@ export default function Auditor({ onChange, onGoMempool }: { onChange: () => voi
       <div className="stack">
         <section className="card">
           <h2>Reviewer identity</h2>
+          {legacyNotice && (
+            <div className="alert warn">
+              Reviewer keys created by an older version (stored without password protection) were removed from this browser.
+              Create a new key below.
+            </div>
+          )}
           <p className="hint">
-            A P-256 key pair is generated <b>in this browser</b>. The private key is non-extractable and stored in IndexedDB — the
-            server only ever receives the public key.
+            A P-256 key pair is generated <b>in this browser</b>. The private key is stored only <b>encrypted</b> in IndexedDB
+            (AES-256-GCM, key derived from your password with PBKDF2-SHA-256 × {PBKDF2_ITERATIONS.toLocaleString()}). The server
+            receives the public key plus a <b>zero-knowledge proof</b> that you hold the private key, never the key itself.
           </p>
           {identities.map((i) => (
             <div
@@ -140,21 +260,64 @@ export default function Auditor({ onChange, onGoMempool }: { onChange: () => voi
             >
               <div className="row between">
                 <b>{i.name}</b>
-                <span className="badge neutral">#{i.auditorId}</span>
+                <span className="row" style={{ gap: 4 }}>
+                  <Badge kind="ok">🔒 encrypted</Badge>
+                  <span className="badge neutral">{i.auditorId ? `#${i.auditorId}` : 'not registered'}</span>
+                </span>
               </div>
               <div style={{ fontSize: 12, color: 'var(--muted)' }}>
                 fpr <Hash value={i.fingerprint} len={16} />
               </div>
             </div>
           ))}
-          <div className="row" style={{ marginTop: 8 }}>
-            <input type="text" placeholder="Your name, e.g. Ana López" value={newName} onChange={(e) => setNewName(e.target.value)} style={{ flex: 1 }} />
-            <button className="btn" disabled={!newName.trim()} onClick={createIdentity}>
-              Create key
+          <div className="stack" style={{ marginTop: 8, gap: 6 }}>
+            <input type="text" placeholder="Your name, e.g. Ana López" value={newName} onChange={(e) => setNewName(e.target.value)} />
+            <input type="password" placeholder={`Key password (min. ${MIN_PASSWORD_LEN} chars)`} value={newPw} onChange={(e) => setNewPw(e.target.value)} autoComplete="new-password" />
+            <input type="password" placeholder="Repeat password" value={newPw2} onChange={(e) => setNewPw2(e.target.value)} autoComplete="new-password" />
+            <button className="btn" disabled={!newName.trim() || newPw.length < MIN_PASSWORD_LEN || creating} onClick={createIdentity}>
+              {creating ? 'Generating key + ZK proof…' : 'Create key & register (ZK proof)'}
             </button>
           </div>
           <ErrorBox error={idErr} />
         </section>
+
+        {me && (
+          <section className="card">
+            <h2>Zero-knowledge identity check</h2>
+            <p className="hint">
+              Prove to the node that you hold <b>{me.name}</b>'s private key <i>without revealing it</i> (Schnorr proof, Fiat–Shamir,
+              bound to a single-use server challenge). The node checks <span className="mono">s·G = R + c·Q</span>.
+            </p>
+            <input type="password" placeholder="Key password" value={zkPw} onChange={(e) => setZkPw(e.target.value)} autoComplete="current-password" />
+            <div className="row" style={{ marginTop: 6 }}>
+              <button className="btn" disabled={!zkPw || zkBusy} onClick={() => proveIdentity(false)}>
+                Prove identity
+              </button>
+              <button className="btn danger" disabled={!zkPw || zkBusy} onClick={() => proveIdentity(true)}>
+                Send forged proof
+              </button>
+            </div>
+            {zkResult && (
+              <>
+                <div className={`alert ${zkResult.valid ? 'ok' : 'err'}`}>
+                  {zkResult.valid ? '✓ Proof accepted' : '✗ Proof rejected'} by the node{zkResult.tampered ? ' (s was forged)' : ''}:{' '}
+                  {zkResult.reason}. Local check: {zkResult.localCheck ? 'valid' : 'invalid'}.
+                </div>
+                <dl className="kv">
+                  <dt>context</dt>
+                  <dd className="mono" style={{ wordBreak: 'break-all' }}>{zkResult.transcript.context}</dd>
+                  <dt>R = k·G</dt>
+                  <dd><Hash value={zkResult.transcript.R} len={24} /></dd>
+                  <dt>c = H(Q,R,ctx)</dt>
+                  <dd><Hash value={zkResult.transcript.c} len={24} /></dd>
+                  <dt>s = k + c·d</dt>
+                  <dd><Hash value={zkResult.transcript.s} len={24} /></dd>
+                </dl>
+              </>
+            )}
+            <ErrorBox error={zkErr} />
+          </section>
+        )}
 
         <section className="card">
           <h2>Review queue</h2>
@@ -222,13 +385,13 @@ export default function Auditor({ onChange, onGoMempool }: { onChange: () => voi
             <button className="btn" onClick={() => verifyArtifact(item).catch(setErr)}>
               Download & verify SHA-256 in browser
             </button>
-            {integrity.status !== 'idle' && (
+            {shownIntegrity && (
               <>
-                <div className={`alert ${integrity.status === 'ok' ? 'ok' : 'err'}`}>
-                  {integrity.status === 'ok' ? '✓ Local hash matches work_hash' : '✗ Hash mismatch — do not sign'}:{' '}
-                  <span className="mono">{integrity.computed.slice(0, 24)}…</span>
+                <div className={`alert ${shownIntegrity.status === 'ok' ? 'ok' : 'err'}`}>
+                  {shownIntegrity.status === 'ok' ? '✓ Local hash matches work_hash' : '✗ Hash mismatch — do not sign'}:{' '}
+                  <span className="mono">{shownIntegrity.computed.slice(0, 24)}…</span>
                 </div>
-                {integrity.preview !== null ? <pre className="pre">{integrity.preview}</pre> : <div className="hint">(binary artifact — no preview)</div>}
+                {shownIntegrity.preview !== null ? <pre className="pre">{shownIntegrity.preview}</pre> : <div className="hint">(binary artifact — no preview)</div>}
               </>
             )}
 
@@ -246,16 +409,24 @@ export default function Auditor({ onChange, onGoMempool }: { onChange: () => voi
 
             <h3>3 · Sign</h3>
             <p className="hint">This is the exact string your private key will sign (the timestamp is set at the moment you click):</p>
-            <Canonical value={previewCanonical(item, '<now>')} />
+            <Canonical value={previewCanonical(item)} />
             <div className="hint" style={{ fontSize: 12 }}>
               fields: {CANONICAL_FIELDS.join(' | ')}
             </div>
             <div className="row" style={{ marginTop: 10 }}>
-              <button className="btn primary" disabled={!me || integrity.status !== 'ok' || signing} onClick={sign}>
+              <input
+                type="password"
+                placeholder="Key password"
+                value={signPw}
+                onChange={(e) => setSignPw(e.target.value)}
+                autoComplete="current-password"
+                style={{ width: 180 }}
+              />
+              <button className="btn primary" disabled={!me || !verified || signing || !signPw} onClick={sign}>
                 {signing ? 'Signing…' : `Sign as ${me?.name ?? '…'} & submit`}
               </button>
               {!me && <Badge kind="bad">create a reviewer identity first</Badge>}
-              {me && integrity.status !== 'ok' && <Badge kind="neutral">verify the artifact first</Badge>}
+              {me && !verified && <Badge kind="neutral">verify the artifact first</Badge>}
             </div>
             <ErrorBox error={err} />
           </section>

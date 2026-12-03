@@ -90,11 +90,24 @@ export default function AgentSimulator({
     setM(p.metrics);
   };
 
-  const onFile = async (f: File | undefined) => {
+  // The node accepts 25 MiB per request; base64 inflates by 4/3, so cap the raw file below that.
+  const MAX_UPLOAD_BYTES = 18 * 1024 * 1024;
+  const onFile = async (input: HTMLInputElement) => {
+    const f = input.files?.[0];
+    input.value = ''; // so picking the same file again still fires onChange
     if (!f) return;
-    const bytes = new Uint8Array(await f.arrayBuffer());
-    setFile({ name: f.name, b64: bytesToB64(bytes), size: bytes.length });
-    setFilename(f.name);
+    setErr(null);
+    if (f.size > MAX_UPLOAD_BYTES) {
+      setErr(`"${f.name}" is ${(f.size / 1048576).toFixed(1)} MiB; the limit is ${MAX_UPLOAD_BYTES / 1048576} MiB.`);
+      return;
+    }
+    try {
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      setFile({ name: f.name, b64: bytesToB64(bytes), size: bytes.length });
+      setFilename(f.name);
+    } catch (e) {
+      setErr(e);
+    }
   };
 
   const submit = async () => {
@@ -169,7 +182,7 @@ export default function AgentSimulator({
             <div className="row between">
               Output content
               <span>
-                or upload: <input type="file" onChange={(e) => onFile(e.target.files?.[0])} />
+                or upload: <input type="file" onChange={(e) => onFile(e.target)} />
               </span>
             </div>
             {file ? (

@@ -179,7 +179,7 @@ export interface ValidatorLive {
 }
 
 export interface ConsensusResult {
-  outcome: 'sealed' | 'no_quorum' | 'rejected' | 'error';
+  outcome: 'sealed' | 'no_quorum' | 'rejected' | 'cancelled' | 'error';
   proposer?: string;
   height?: number;
   hash?: string;
@@ -231,7 +231,7 @@ export interface Round {
   mode: 'pow' | 'pos';
   attempt: number;
   proposer: string | null;
-  participants: { validator: string; stake: number; vote: string }[];
+  participants: { validator: string; stake: number; attempts?: number; vote: string }[];
   block_height: number | null;
   quorum_stake: number;
   total_stake: number;
@@ -266,11 +266,27 @@ export class ApiError extends Error {
   }
 }
 
+export interface ZkProofBody {
+  R: string;
+  s: string;
+  challenge: string;
+}
+
+export interface ZkVerdict {
+  valid: boolean;
+  reason: string;
+  auditor: string;
+  transcript: { context: string; R: string; c: string; s: string };
+}
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  // The node only accepts POSTs declared as JSON (a cross-site form cannot send that without a
+  // CORS preflight, which the node never approves), so every POST carries a JSON body.
+  const payload = method === 'POST' ? JSON.stringify(body ?? {}) : undefined;
   const res = await fetch(path, {
     method,
-    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
+    headers: payload !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: payload,
   });
   const text = await res.text();
   let data: any = null;
@@ -279,7 +295,10 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   } catch {
     /* non-JSON error page */
   }
-  if (!res.ok) throw new ApiError(data?.error ?? `HTTP ${res.status}`, res.status, data?.details);
+  if (!res.ok) {
+    const fallback = res.status === 413 ? 'the upload is too large for the node (limit 25 MiB per request)' : `HTTP ${res.status}`;
+    throw new ApiError(data?.error ?? fallback, res.status, data?.details);
+  }
   return data as T;
 }
 
@@ -300,8 +319,17 @@ export const api = {
     request<{ filename: string; work_hash: string; content_b64: string }>('GET', `/api/work/${id}/content`),
   reviewQueue: () => request<WorkItem[]>('GET', '/api/review-queue'),
 
-  registerAuditor: (name: string, public_key_spki: string) =>
-    request<{ id: number; name: string; fingerprint: string }>('POST', '/api/auditors', { name, public_key_spki }),
+  zkChallenge: () => request<{ challenge: string; expires_in_ms: number; domain: string }>('POST', '/api/zk/challenge'),
+  registerAuditor: (name: string, public_key_spki: string, zk_proof: ZkProofBody) =>
+    request<{ id: number; name: string; fingerprint: string; zk: { verified: boolean; context: string; c: string } }>(
+      'POST',
+      '/api/auditors',
+      { name, public_key_spki, zk_proof },
+    ),
+  auditorByFingerprint: (fpr: string) =>
+    request<{ id: number; name: string; fingerprint: string; zk_proof: boolean }>('GET', `/api/auditors/by-fingerprint/${fpr}`),
+  proveIdentity: (auditorId: number, zk_proof: ZkProofBody) =>
+    request<ZkVerdict>('POST', `/api/auditors/${auditorId}/prove`, { zk_proof }),
 
   submitTx: (body: {
     work_item_id: number;
@@ -348,8 +376,10 @@ export const api = {
       | 'node_copy'
       | 'reward_amount'
       | 'intermediate_block'
-      | 'block_hash',
+      | 'block_hash'
+      | 'zk_proof',
   ) => request<{ kind: string; target: string; change: string }>('POST', '/api/demo/tamper', { kind }),
-  restore: () => request<{ restored: number }>('POST', '/api/demo/restore'),
+  restore: () =>
+    request<{ restored: number; failed: { node_id: number; reason: string }[] }>('POST', '/api/demo/restore'),
   reset: () => request<unknown>('POST', '/api/demo/reset'),
 };

@@ -60,25 +60,44 @@ export const CANONICAL_FIELDS = [
   'decision', 'comment_hash', 'auditor_fingerprint', 'timestamp_ms',
 ];
 
-/** Polls fn every `ms` while mounted; returns [data, error, reload]. */
+/**
+ * Polls fn every `ms` while mounted; returns [data, error, reload].
+ * The next poll is scheduled only after the previous one settles (no pile-up against a slow node),
+ * and a response is dropped if a newer request started after it or the component unmounted.
+ */
 export function usePoll<T>(fn: () => Promise<T>, ms: number, deps: unknown[] = []) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<unknown>(null);
   const fnRef = useRef(fn);
   fnRef.current = fn;
+  const seq = useRef(0);
+  const alive = useRef(true);
   const load = useRef(async () => {
+    const mine = ++seq.current;
     try {
-      setData(await fnRef.current());
-      setError(null);
+      const v = await fnRef.current();
+      if (alive.current && mine === seq.current) {
+        setData(v);
+        setError(null);
+      }
     } catch (e) {
-      setError(e);
+      if (alive.current && mine === seq.current) setError(e);
     }
   }).current;
   useEffect(() => {
-    load();
-    if (!ms) return;
-    const t = setInterval(load, ms);
-    return () => clearInterval(t);
+    alive.current = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    const tick = async () => {
+      await load();
+      if (!stopped && ms) timer = setTimeout(tick, ms);
+    };
+    tick();
+    return () => {
+      stopped = true;
+      alive.current = false;
+      if (timer) clearTimeout(timer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ms, ...deps]);
   return [data, error, load] as const;

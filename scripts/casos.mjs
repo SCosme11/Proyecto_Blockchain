@@ -1,8 +1,13 @@
 // Covers the "Casos que la aplicación debe contemplar" list (guia_simulador_blockchain.pdf,
 // sección 5) against a running node. Complements scripts/e2e.mjs, which is the happy-path
 // smoke test; this script is specifically about robustness under bad/edge-case input.
-//   node scripts/casos.mjs [http://127.0.0.1:8080]
-const BASE = process.argv[2] ?? 'http://127.0.0.1:8080';
+//   node scripts/casos.mjs http://127.0.0.1:8081    (URL required; it wipes that node's demo data)
+import {
+  newKeyPair, prove, registerAuditor, hex, buildCanonical, baseUrlFromArgs, makeApi, installCrashSummary,
+} from './zk.mjs';
+import http from 'node:http';
+
+const BASE = baseUrlFromArgs('casos.mjs');
 const { subtle } = globalThis.crypto;
 
 let failures = 0;
@@ -10,30 +15,16 @@ const check = (ok, what, extra = '') => {
   console.log(`[${ok ? ' OK ' : 'FAIL'}] ${what}${extra ? '  ' + extra : ''}`);
   if (!ok) failures++;
 };
+installCrashSummary(() => failures);
 
-async function api(method, path, body) {
-  const res = await fetch(BASE + path, {
-    method,
-    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  const text = await res.text();
-  let json = null;
-  try { json = text ? JSON.parse(text) : null; } catch { /* non-JSON */ }
-  return { status: res.status, json, raw: text };
-}
+const api = makeApi(BASE);
 
-const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
-const sha256hex = async (text) => hex(await subtle.digest('SHA-256', new TextEncoder().encode(text)));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function signAndSubmit(auditor, keys, workItem, decision = 'APPROVED') {
   const comment = 'ok';
   const ts = Date.now();
-  const canonical = [
-    'v1', workItem.id, workItem.work_hash, workItem.artifact_type, workItem.score, workItem.rules_hash,
-    decision, await sha256hex(comment), auditor.fingerprint, ts,
-  ].join('|');
+  const canonical = await buildCanonical(workItem, decision, comment, auditor.fingerprint, ts);
   const sig = hex(await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, keys.privateKey, new TextEncoder().encode(canonical)));
   return api('POST', '/api/transactions', {
     work_item_id: workItem.id, auditor_id: auditor.id, decision, comment, timestamp_ms: ts, signature: sig, canonical,
@@ -50,7 +41,13 @@ async function waitForRound() {
   return snap;
 }
 
-await api('POST', '/api/demo/reset');
+{
+  const r0 = await api('POST', '/api/demo/reset');
+  if (r0.status !== 200) {
+    console.error(`cannot reset the node (HTTP ${r0.status}: ${r0.json?.error ?? r0.raw}); is a round running?`);
+    process.exit(1);
+  }
+}
 
 // ---------------- Entradas inválidas ----------------
 check((await api('POST', '/api/nodes', { count: 5, stake: 100 })).status === 400, 'N=5 (<10) rechazado');
@@ -95,7 +92,49 @@ for (const [what, path, body] of [
   check(s >= 400 && s < 500, `entrada mal formada: ${what} -> ${s}`);
 }
 check((await raw('GET', '/api/blocks/99999999999999999999')) < 500, 'altura de bloque desbordada no da 500');
-check((await raw('GET', '/api/events?limit=abc')) === 200, 'limit no numérico en /api/events se ignora');
+check((await raw('GET', '/api/events?limit=abc')) === 400, 'limit no numérico en /api/events -> 400 (no se ignora en silencio)');
+check((await raw('GET', '/api/events?limit=20')) === 200, 'limit válido en /api/events -> 200');
+
+// ---------------- Endurecimiento de la API (auditoría con IA) ----------------
+{
+  const form = await fetch(BASE + '/api/consensus/stop', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '{}' });
+  check(form.status === 415, 'POST sin Content-Type JSON (formulario de otro sitio) -> 415', form.status);
+  check(!form.headers.get('access-control-allow-origin'), 'sin cabeceras CORS: otro origen no puede leer la API');
+  // fetch() drops a custom Host header (forbidden header), so use node:http, like a rebinding browser would.
+  const rebind = await new Promise((resolve, reject) => {
+    const u = new URL(BASE + '/api/stats');
+    http.get({ host: u.hostname, port: u.port, path: u.pathname, headers: { Host: 'evil.example:' + u.port } }, (res) => {
+      res.resume();
+      resolve({ status: res.statusCode });
+    }).on('error', reject);
+  });
+  check(rebind.status === 403, 'Host ajeno con servidor en loopback (DNS rebinding) -> 403', rebind.status);
+  const nul = await api('POST', '/api/work', { agent_name: 'a\u0000b', artifact_type: 'code', filename: 'x', content_text: 'x',
+    metrics: { self_confidence: 0.5, tests_passed_ratio: 0.5, lines_changed: 1 } });
+  check(nul.status === 400, 'byte NUL en un campo de texto -> 400', nul.json?.error);
+  const both = await api('POST', '/api/work', { agent_name: 'a', artifact_type: 'code', filename: 'x', content_text: 'x', content_b64: 'eA==',
+    metrics: { self_confidence: 0.5, tests_passed_ratio: 0.5, lines_changed: 1 } });
+  check(both.status === 400, 'content_text y content_b64 a la vez -> 400', both.json?.error);
+  const big = await api('POST', '/api/consensus/propose', { mode: 'pow', nodes: 4294967306, difficulty_hex_zeros: 1 });
+  check(big.status === 400, 'entero fuera de rango (4294967306 no se trunca a 10) -> 400', big.json?.error);
+  const k1 = await newKeyPair();
+  const r1 = await registerAuditor(api, 'Huella Uno', k1);
+  const fp = await api('GET', `/api/auditors/by-fingerprint/${r1.json?.fingerprint}`);
+  check(fp.status === 200 && fp.json?.id === r1.json?.id && fp.json?.zk_proof === true, 'buscar revisor por huella -> id actual');
+  check((await api('GET', `/api/auditors/by-fingerprint/${'0'.repeat(64)}`)).status === 404, 'huella desconocida -> 404');
+  const again = await registerAuditor(api, 'Huella Uno', k1);
+  check(again.status === 200 && again.json?.id === r1.json?.id && again.json?.created === false, 'registrar la misma llave otra vez -> 200 (no duplica)');
+  const other = await registerAuditor(api, 'Otro Nombre', k1);
+  check(other.status === 409, 'la misma llave con otro nombre -> 409', other.json?.error);
+  const spaced = await (async () => {
+    const { challenge } = (await api('POST', '/api/zk/challenge')).json;
+    const proof = await prove(k1, `register|Huella Uno|${challenge}`);
+    return api('POST', '/api/auditors', { name: 'Huella Uno', public_key_spki: k1.spki + '\n', zk_proof: { ...proof, challenge } });
+  })();
+  check(spaced.status >= 400 || spaced.json?.id === r1.json?.id, 'la misma llave con otra codificación no crea otra identidad', spaced.status);
+  check((await api('POST', '/api/auditors/99999999999/prove', { zk_proof: { R: '04', s: '01', challenge: 'x' } })).status === 404,
+    'id de revisor fuera de rango INTEGER -> 404');
+}
 
 // ---------------- Mempool vacío ----------------
 await api('POST', '/api/demo/reset');
@@ -111,9 +150,8 @@ const zeroed = (await api('POST', '/api/nodes', { count: 10, stake: 0 })).json;
 // initial value, not to 0), so zero each one explicitly.
 for (const n of zeroed) await api('POST', `/api/nodes/${n.id}/stake`, { delta: -n.stake });
 // need at least one pending tx so the "zero stake" check (not the "empty mempool" one) fires
-const keys = await subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
-const spki = Buffer.from(await subtle.exportKey('spki', keys.publicKey)).toString('base64');
-const auditor = (await api('POST', '/api/auditors', { name: 'Casos Auditor', public_key_spki: spki })).json;
+const keys = await newKeyPair();
+const auditor = (await registerAuditor(api, 'Casos Auditor', keys)).json;
 const submitMed = (n) => api('POST', '/api/work', {
   agent_name: `agent-${n}`, artifact_type: 'code', filename: `${n}.txt`,
   content_text: `output ${n} @ ${Date.now()}-${Math.random()}`,
@@ -131,7 +169,7 @@ const neg = await api('POST', `/api/nodes/${provisioned[0].id}/stake`, { delta: 
 check(neg.status === 409, 'apuesta que deja el stake negativo se rechaza', neg.json?.error);
 
 // ---------------- Ronda ya corriendo ----------------
-// Nodes were zeroed out two sections ago; give them stake back so this round can actually run.
+// Top the freshly provisioned nodes up (stake 50 each) so this round has a comfortable stake to bet.
 for (const n of (await api('GET', '/api/nodes')).json) await api('POST', `/api/nodes/${n.id}/stake`, { delta: 100 });
 const work2 = (await submitMed('busy')).json;
 await signAndSubmit(auditor, keys, work2);
@@ -183,13 +221,60 @@ async function resetWithNodes(stake = 100) {
   await api('POST', '/api/nodes', { count: 10, stake });
 }
 
+// ---------------- Conocimiento cero (prueba de posesión de la clave) ----------------
+{
+  const k = await newKeyPair();
+  const other = await newKeyPair();
+  const challenge = async () => (await api('POST', '/api/zk/challenge')).json.challenge;
+
+  const none = await api('POST', '/api/auditors', { name: 'ZK', public_key_spki: k.spki });
+  check(none.status === 400, 'ZK: registro sin prueba -> 400', none.json?.error);
+
+  let c = await challenge();
+  const wrongKey = await api('POST', '/api/auditors', {
+    name: 'ZK', public_key_spki: k.spki, zk_proof: { ...(await prove(other, `register|ZK|${c}`)), challenge: c },
+  });
+  check(wrongKey.status === 400, 'ZK: prueba hecha con OTRA clave privada -> 400 (no se puede registrar una clave ajena)', wrongKey.json?.error);
+  const reuse = await api('POST', '/api/auditors', {
+    name: 'ZK', public_key_spki: k.spki, zk_proof: { ...(await prove(k, `register|ZK|${c}`)), challenge: c },
+  });
+  check(reuse.status === 400, 'ZK: reto ya consumido (replay) -> 400', reuse.json?.error);
+
+  c = await challenge();
+  const p = await prove(k, `register|ZK|${c}`);
+  const forged = await api('POST', '/api/auditors', {
+    name: 'ZK', public_key_spki: k.spki, zk_proof: { R: p.R, s: p.s.slice(0, -1) + (p.s.at(-1) === '0' ? '1' : '0'), challenge: c },
+  });
+  check(forged.status === 400, 'ZK: respuesta s alterada -> 400', forged.json?.error);
+
+  c = await challenge();
+  const ctxSwap = await api('POST', '/api/auditors', {
+    name: 'Otro Nombre', public_key_spki: k.spki, zk_proof: { ...(await prove(k, `register|ZK|${c}`)), challenge: c },
+  });
+  check(ctxSwap.status === 400, 'ZK: prueba ligada a otro contexto (nombre) -> 400', ctxSwap.json?.error);
+
+  const bogus = await api('POST', '/api/auditors', {
+    name: 'ZK', public_key_spki: k.spki, zk_proof: { R: 'zz', s: 7, challenge: 'x' },
+  });
+  check(bogus.status === 400, 'ZK: prueba con tipos inválidos -> 400 (nunca 500)', bogus.json?.error);
+
+  const good = await registerAuditor(api, 'ZK', k);
+  check(good.status === 201 && good.json?.zk?.verified, 'ZK: prueba honesta -> auditor registrado');
+
+  c = await challenge();
+  const loginOther = await api('POST', `/api/auditors/${good.json.id}/prove`, {
+    zk_proof: { ...(await prove(other, `login|${good.json.id}|${c}`)), challenge: c },
+  });
+  check(loginOther.json?.valid === false, 'ZK: suplantar a un auditor sin su clave -> prueba rechazada', loginOther.json?.reason);
+}
+
 // ---------------- Transacciones ----------------
 await resetWithNodes();
 {
   const w = (await submitMed('tx-cases')).json;
   const comment = 'ok';
   const ts = Date.now();
-  const canonical = ['v1', w.id, w.work_hash, w.artifact_type, w.score, w.rules_hash, 'APPROVED', await sha256hex(comment), auditor.fingerprint, ts].join('|');
+  const canonical = await buildCanonical(w, 'APPROVED', comment, auditor.fingerprint, ts);
   const sig = hex(await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, keys.privateKey, new TextEncoder().encode(canonical)));
   const body = { work_item_id: w.id, auditor_id: auditor.id, decision: 'APPROVED', comment, timestamp_ms: ts, signature: sig, canonical };
 
@@ -242,7 +327,7 @@ await resetWithNodes();
   await api('POST', '/api/consensus/stop');
   const snap = await waitForRound();
   check(!snap.running, 'la ronda cancelada termina (no queda corriendo)');
-  check(snap.result?.outcome === 'no_quorum' || snap.result?.outcome === 'sealed', 'cancelar deja un resultado claro', snap.result?.outcome + ' ' + (snap.result?.error ?? ''));
+  check(snap.result?.outcome === 'cancelled' || snap.result?.outcome === 'sealed', 'cancelar deja un resultado claro (cancelled)', snap.result?.outcome + ' ' + (snap.result?.error ?? ''));
   const st = (await api('GET', '/api/stats')).json;
   if (snap.result?.outcome === 'no_quorum') check(st.height === h0 && st.mempool === 1, 'cancelar no deja la cadena inconsistente (altura igual, tx sigue en mempool)');
   check((await api('GET', '/api/chain/verify')).json.ok, 'la cadena sigue válida tras cancelar');
@@ -416,7 +501,8 @@ await resetWithNodes();
   check(picks[0] === picks[1], 'misma semilla -> mismo subconjunto de validadores', picks[0]);
   const { snap: other } = await seal('pos', { validators: 5, seed: 99999 });
   const diff = other.validators.map((v) => v.name).join(',');
-  check(diff !== picks[0] || true, 'otra semilla puede dar otro subconjunto', diff);
+  // Not an assertion: another seed MAY draw the same subset by chance; shown for the record.
+  console.log(`[INFO] otra semilla (99999) eligió: ${diff}${diff === picks[0] ? ' (coincide por azar)' : ''}`);
 }
 
 // ---------------- PoS: votación exactamente en 2/3 ----------------

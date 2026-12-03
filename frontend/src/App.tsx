@@ -7,25 +7,54 @@ import Mempool from './tabs/Mempool';
 import ConsensusArena from './tabs/ConsensusArena';
 import ChainExplorer from './tabs/ChainExplorer';
 
-type Tab = 'agent' | 'review' | 'mempool' | 'consensus' | 'chain';
+const TABS = ['agent', 'review', 'mempool', 'consensus', 'chain'] as const;
+type Tab = (typeof TABS)[number];
 
 function loadTab(): Tab {
   try {
-    return (localStorage.getItem('ledger.tab') as Tab) || 'agent';
+    const t = localStorage.getItem('ledger.tab');
+    return (TABS as readonly string[]).includes(t ?? '') ? (t as Tab) : 'agent';
   } catch {
     return 'agent';
   }
 }
 
+// WebCrypto (subtle) only exists in secure contexts: https:// or localhost.
+const secureContext = typeof window !== 'undefined' && window.isSecureContext && !!globalThis.crypto?.subtle;
+
 export default function App() {
   const [tab, setTab] = useState<Tab>(loadTab);
   const [config, setConfig] = useState<Config | null>(null);
   const [configErr, setConfigErr] = useState<unknown>(null);
+  const [resetErr, setResetErr] = useState<unknown>(null);
   const [stats, statsErr, reloadStats] = usePoll(api.stats, 2000);
 
+  // Retry until the node answers (it may be started after the page is opened).
   useEffect(() => {
-    api.config().then(setConfig, setConfigErr);
-  }, []);
+    if (config) return;
+    let cancelled = false;
+    const attempt = () =>
+      api.config().then(
+        (c) => {
+          if (!cancelled) {
+            setConfig(c);
+            setConfigErr(null);
+          }
+        },
+        (e) => {
+          if (!cancelled) {
+            setConfigErr(e);
+            timer = setTimeout(attempt, 3000);
+          }
+        },
+      );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    attempt();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [config]);
   useEffect(() => {
     try {
       localStorage.setItem('ledger.tab', tab);
@@ -44,7 +73,12 @@ export default function App() {
 
   const resetAll = async () => {
     if (!confirm('Delete all work items, transactions and blocks (keeps genesis, nodes and auditors)?')) return;
-    await api.reset();
+    setResetErr(null);
+    try {
+      await api.reset();
+    } catch (e) {
+      setResetErr(e);
+    }
     reloadStats();
   };
 
@@ -69,9 +103,13 @@ export default function App() {
         </button>
       </header>
 
-      {!!(configErr || statsErr) && (
-        <ErrorBox error={`Cannot reach the C++ node: ${String(configErr ?? statsErr)}. Is ledger_server running?`} />
+      {!secureContext && (
+        <ErrorBox error="This page is not a secure context, so the browser disables WebCrypto and reviewers cannot create keys or sign. Open it via http://localhost / http://127.0.0.1 or over https." />
       )}
+      {!!(statsErr || (configErr && !config)) && (
+        <ErrorBox error={`Cannot reach the C++ node: ${String(statsErr ?? configErr)}. Is ledger_server running?`} />
+      )}
+      <ErrorBox error={resetErr} />
 
       <nav className="flow">
         {steps.map((s) => (

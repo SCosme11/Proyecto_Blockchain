@@ -7,9 +7,7 @@ const EVENT_BADGE: Record<string, 'ok' | 'bad' | 'neutral' | 'info'> = {
   round_rejected: 'neutral',
   slash: 'bad',
   reward_confirmed: 'info',
-};
-
-const EVENT_BADGE_EXTRA: Record<string, 'ok' | 'bad' | 'neutral' | 'info'> = {
+  zk: 'info',
   node_reject: 'bad',
   vote_rejected: 'bad',
   chain_rejected: 'bad',
@@ -108,8 +106,15 @@ export default function ConsensusArena({
   useEffect(() => {
     const es = new EventSource('/api/consensus/stream');
     es.onmessage = (ev) => {
-      const s: ConsensusSnapshot = JSON.parse(ev.data);
+      let s: ConsensusSnapshot;
+      try {
+        s = JSON.parse(ev.data);
+      } catch {
+        return; // a truncated/garbled SSE frame: wait for the next snapshot
+      }
       setSnap(s);
+      // A round started elsewhere (another tab, a script) or before a reload: show it in its own mode.
+      if (s.running && (s.mode === 'pow' || s.mode === 'pos')) setMode(s.mode);
       if (!s.running && s.result && s.round !== lastRound.current) {
         lastRound.current = s.round;
         reloadRounds();
@@ -138,7 +143,11 @@ export default function ConsensusArena({
         p.validators = subset;
         p.bet_pct = betPct;
         p.vote_window_ms = voteWindow;
-        if (seed.trim() !== '') p.seed = Number(seed);
+        if (seed.trim() !== '') {
+          // Must be sent exactly as typed, or the round would not be reproducible from it.
+          if (!/^\d{1,15}$/.test(seed.trim())) throw new Error('seed must be a whole number with at most 15 digits');
+          p.seed = Number(seed.trim());
+        }
       }
       setSnap(await api.propose(p));
     } catch (e) {
@@ -193,7 +202,7 @@ export default function ConsensusArena({
             </p>
           ) : (
             <p className="hint">
-              Un sorteo ponderado por stake elige un <b>proponente</b> (determinístico, sin cómputo). El bloque se sella si
+              Un sorteo ponderado por la apuesta elige un <b>proponente</b> (determinístico, sin cómputo). El bloque se sella si
               validadores con ≥ 2/3 del stake votan a favor. Un proponente deshonesto es rechazado, castigado y se repite el
               sorteo con el resto.
             </p>
@@ -330,7 +339,7 @@ export default function ConsensusArena({
                 {mode === 'pow' ? `⛏ Minar con ${n} nodos` : `Proponer con ${n} nodos`}
               </button>
             ) : (
-              <button className="btn danger" onClick={() => api.stopConsensus()}>
+              <button className="btn danger" onClick={() => api.stopConsensus().catch(setErr)}>
                 Detener ronda
               </button>
             )}
@@ -646,7 +655,7 @@ export default function ConsensusArena({
           )}
         </section>
         <section className="card">
-          <h2>Recompensas PoW (6 confirmaciones)</h2>
+          <h2>Recompensas PoW ({config.reward_confirmations} confirmaciones)</h2>
           <p className="hint">
             La recompensa ({config.block_reward}) del bloque de altura h queda pendiente hasta que la cadena alcanza h+{config.reward_confirmations}; solo
             entonces se acredita al saldo del minero. Pedirla antes se rechaza.
@@ -682,7 +691,11 @@ export default function ConsensusArena({
                                 .claimReward(w.height)
                                 .then((r) => setNotice({ kind: 'ok', text: `Recompensa del bloque #${r.height}: +${r.amount} ya acreditada a ${r.miner}` }))
                                 .catch((e) => setNotice({ kind: 'bad', text: String(e?.message ?? e) }))
-                                .finally(() => reloadEvents())
+                                .finally(() => {
+                                  reloadEvents();
+                                  reloadRewards();
+                                  reloadNodes();
+                                })
                             }
                           >
                             reclamar
@@ -708,7 +721,7 @@ export default function ConsensusArena({
             {events.map((e, i) => (
               <div key={i} className="row between" style={{ fontSize: 13 }}>
                 <span>
-                  <Badge kind={EVENT_BADGE[e.type] ?? EVENT_BADGE_EXTRA[e.type] ?? 'neutral'}>{e.type}</Badge> {e.message}
+                  <Badge kind={EVENT_BADGE[e.type] ?? 'neutral'}>{e.type}</Badge> {e.message}
                 </span>
                 <span style={{ color: 'var(--muted)', fontSize: 11 }}>{new Date(e.created_at).toLocaleString()}</span>
               </div>

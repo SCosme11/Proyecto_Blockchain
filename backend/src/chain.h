@@ -81,6 +81,13 @@ int64_t quorum_threshold(int64_t total_stake);
 // block at difficulty 0, which every hash satisfies.
 constexpr int kMinDifficultyHexZeros = 1;
 
+// Node-count range fixed by the assignment guide (10 <= N <= 20), shared by the API and consensus.
+constexpr int kMinNodes = 10;
+constexpr int kMaxNodes = 20;
+
+// Upper bound for any stake/bet/delta, so sums and products of stakes can never overflow int64.
+constexpr int64_t kMaxStake = 1'000'000'000'000LL;
+
 struct VoteStake {
     std::string name;
     int64_t stake = 0;
@@ -95,5 +102,20 @@ struct VoteStake {
 // Signature validity is checked separately by the caller (it needs the keys).
 std::vector<std::string> check_vote_set(const std::vector<StakeEntry>& snapshot, const std::vector<VoteStake>& votes,
                                         int64_t total_stake, int64_t quorum_stake);
+
+// ---------- What proposers and validators sign ----------
+// The block hash alone does not cover the PoS metadata that check_block relies on (the frozen
+// stake snapshot, the redraw attempt, the quorum denominator, each voter's weight). So signatures
+// are over domain-separated messages that commit to it: rewriting any of it in the database (or in
+// a chain sent by a peer) invalidates the signatures. A proposal signature can never be replayed
+// as a vote, and vice versa.
+//   snapshot_root = SHA-256("name:stake;" for each entry, sorted by name), "" for PoW
+std::string snapshot_root(const std::vector<StakeEntry>& snapshot);
+// "propose|v1|<block_hash>|<pow|pos>|<snapshot_root>|<attempt>|<total_stake>"
+std::string proposal_message(const std::string& block_hash, const std::string& mode, const std::string& snap_root,
+                             int attempt, int64_t total_stake);
+// "vote|v1|<block_hash>|<validator>|<stake>|<snapshot_root>|<attempt>|<total_stake>"
+std::string vote_message(const std::string& block_hash, const std::string& validator, int64_t stake,
+                         const std::string& snap_root, int attempt, int64_t total_stake);
 
 }  // namespace chain

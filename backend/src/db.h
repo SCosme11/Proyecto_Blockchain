@@ -13,6 +13,8 @@
 // hold a Db::Lock (or a Db::Transaction) to run several statements atomically.
 struct DbError : std::runtime_error {
     using std::runtime_error::runtime_error;
+    DbError(const std::string& m, std::string state) : std::runtime_error(m), sqlstate(std::move(state)) {}
+    std::string sqlstate;  // e.g. "23505" (unique violation); empty if not from the server
 };
 
 struct Param {
@@ -77,4 +79,5 @@ public:
 private:
     PGconn* conn_ = nullptr;
     std::recursive_mutex mu_;
+    int tx_depth_ = 0;  // > 0 while a Db::Transaction is open (no silent reconnect then)
 };

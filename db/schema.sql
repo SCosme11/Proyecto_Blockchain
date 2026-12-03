@@ -12,13 +12,14 @@ CREATE TABLE IF NOT EXISTS auditors (
 );
 
 -- Permissioned nodes (company machines). The same set of nodes acts as miners in PoW mode
--- or as validators in PoS mode -- it is one identity/key-pair registry either way. Private
--- key kept here ONLY for the demo: in production each node holds its own key in an HSM.
+-- or as validators in PoS mode -- it is one identity/key-pair registry either way. The private
+-- key is stored ENCRYPTED with a key derived from NODE_KEY_PASSPHRASE (never in plaintext); the
+-- server decrypts it into memory at startup. In production each node would hold it in an HSM.
 CREATE TABLE IF NOT EXISTS nodes (
     id              SERIAL PRIMARY KEY,
     name            TEXT NOT NULL UNIQUE,
     public_key_spki TEXT NOT NULL,
-    private_key_pem TEXT NOT NULL,
+    private_key_enc TEXT NOT NULL,                  -- "enc:v1:..." scrypt + AES-256-GCM (crypto::seal_secret)
     stake           BIGINT NOT NULL DEFAULT 0,
     active          BOOLEAN NOT NULL DEFAULT true,
     slashed         BOOLEAN NOT NULL DEFAULT false,
@@ -117,7 +118,7 @@ CREATE TABLE IF NOT EXISTS consensus_rounds (
     quorum_stake  BIGINT NOT NULL,
     total_stake   BIGINT NOT NULL,
     duration_ms   BIGINT NOT NULL,
-    outcome       TEXT NOT NULL CHECK (outcome IN ('sealed','no_quorum','rejected','rejected_retry')),
+    outcome       TEXT NOT NULL CHECK (outcome IN ('sealed','no_quorum','rejected','rejected_retry','cancelled')),
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -160,3 +161,30 @@ CREATE TABLE IF NOT EXISTS event_log (
     message    TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Private-key safeguard: encrypted node keys. On a database created before this column existed
+-- the server encrypts every legacy plaintext `private_key_pem` into it and then DROPS that column
+-- (Ledger::unlock_node_keys).
+ALTER TABLE nodes ADD COLUMN IF NOT EXISTS private_key_enc TEXT;
+
+-- Zero-knowledge proof (Schnorr NIZK, see backend/src/zk.h) that the auditor knows the private key
+-- of public_key_spki, submitted at registration and re-verified for every on-chain transaction.
+ALTER TABLE auditors ADD COLUMN IF NOT EXISTS zk_r       TEXT;
+ALTER TABLE auditors ADD COLUMN IF NOT EXISTS zk_s       TEXT;
+ALTER TABLE auditors ADD COLUMN IF NOT EXISTS zk_context TEXT;
+
+-- Audit fixes (docs/auditoria_ia). Idempotent so they also upgrade databases created earlier.
+-- A round stopped by the user is recorded as 'cancelled'.
+ALTER TABLE consensus_rounds DROP CONSTRAINT IF EXISTS consensus_rounds_outcome_check;
+ALTER TABLE consensus_rounds ADD CONSTRAINT consensus_rounds_outcome_check
+    CHECK (outcome IN ('sealed','no_quorum','rejected','rejected_retry','cancelled'));
+-- Block pages and verify_chain look transactions up by block.
+CREATE INDEX IF NOT EXISTS transactions_block_height ON transactions (block_height);
+-- Stake bookkeeping can never go negative (locked may exceed stake briefly: a slash during a round).
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'nodes_amounts_check') THEN
+        ALTER TABLE nodes ADD CONSTRAINT nodes_amounts_check
+            CHECK (stake >= 0 AND balance >= 0 AND locked >= 0);
+    END IF;
+END $$;

@@ -21,6 +21,7 @@ struct AppContext {
     int64_t block_reward;  // PoW reward, paid at 6 confirmations
     int64_t pos_reward;    // PoS reward, paid when the block is accepted
     int64_t tx_value;      // "value" of one transaction (punishment rule B)
+    std::string server_host;  // SERVER_HOST: when loopback, requests must also name loopback in Host
 };
 
 void register_routes(httplib::Server& svr, AppContext& ctx);

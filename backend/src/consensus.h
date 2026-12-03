@@ -63,6 +63,11 @@ public:
     nlohmann::json snapshot();
     bool running() const { return running_.load(); }
 
+    // Reserves the coordinator so that no round can start (used by the demo reset, so "reset"
+    // and "start a round" can never interleave). Returns false if a round is running or starting.
+    bool try_reserve();
+    void release_reservation();
+
     // External vote on behalf of a validator (PoS, during VOTACION). Only validators that were
     // simulated as non-responsive can still vote; anything else is rejected with a clear
     // message. `status` is the HTTP status to answer with.
@@ -95,8 +100,13 @@ private:
     void mine(MinerSlot* slot, int miner_index, int n, chain::BlockHeader header, int difficulty_hex_zeros);
 
     void run_pos(int abstain_count);
-    void cast_vote(VoterSlot* slot, std::string block_hash, std::string proposer_sig, std::string proposer_pubkey,
+    // `proposal_msg` is what the proposer signed; the validator signs its own vote_message.
+    void cast_vote(VoterSlot* slot, std::string block_hash, std::string proposal_msg, std::string proposer_sig,
+                   std::string proposer_pubkey, std::string snap_root, int attempt, int64_t total_stake,
                    int64_t window_deadline_ms);
+    // Writes one consensus_rounds row (every way a round can end leaves a record).
+    void record_round(const std::string& mode, int attempt, const std::string& proposer, const nlohmann::json& participants,
+                      int64_t quorum, int64_t total, int64_t duration, const std::string& outcome);
     void set_phase(const std::string& phase);
     void phase_pause();
     void publish_block(const ChainBlock& cb);
@@ -109,6 +119,8 @@ private:
     std::mutex mu_;  // guards everything below that is not atomic
     std::thread worker_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> starting_{false};  // a start() is preparing a round, or a reset holds the coordinator
+    int64_t vote_deadline_ms_ = 0;      // PoS: when the current VOTACION window closes
     std::atomic<bool> found_{false};  // PoW: set once any miner wins, to stop the rest
     std::atomic<bool> stop_{false};
     std::string mode_;

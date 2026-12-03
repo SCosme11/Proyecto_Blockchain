@@ -33,5 +33,24 @@ bool verify_p256(const std::string& spki_b64, const std::string& msg, const std:
 // SHA-256 of the DER SubjectPublicKeyInfo, hex. Used as the auditor's on-chain identity.
 std::string fingerprint(const std::string& spki_b64);
 bool is_p256_spki(const std::string& spki_b64);
+// The one accepted text form of a public key: strict DER (no trailing bytes) re-encoded as base64
+// without whitespace, or "" if invalid. Store and compare keys in this form.
+std::string canonical_spki(const std::string& spki_b64);
+// Encoded EC point of a P-256 SPKI (as stored in the key), or empty. Used by the ZK verifier.
+Bytes public_point(const std::string& spki_b64);
+
+// Cryptographically secure random bytes (OpenSSL RAND_bytes). Throws on failure.
+Bytes random_bytes(size_t n);
+
+// ---------- Secrets at rest ----------
+// Encrypts `plaintext` (e.g. a node's private key PEM) with a key derived from `passphrase`:
+//   key = scrypt(passphrase, salt[16], N=2^15, r=8, p=1) -> 32 bytes
+//   AES-256-GCM, iv[12], tag[16]; the format tag is authenticated as AAD.
+// Output: "enc:v1:<salt b64>:<iv b64>:<ciphertext b64>:<tag b64>". Throws on failure.
+std::string seal_secret(const std::string& plaintext, const std::string& passphrase);
+// Inverse of seal_secret. Returns false (out untouched) for a wrong passphrase or any
+// tampering (the GCM tag does not verify) or a malformed blob.
+bool open_secret(const std::string& sealed, const std::string& passphrase, std::string& out);
+bool is_sealed(const std::string& s);
 
 }  // namespace crypto

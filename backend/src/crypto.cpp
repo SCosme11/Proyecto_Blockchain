@@ -4,9 +4,12 @@
 #include <openssl/bn.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
+#include <openssl/kdf.h>
 #include <openssl/pem.h>
+#include <openssl/rand.h>
 #include <openssl/x509.h>
 
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 
@@ -23,11 +26,20 @@ using MdCtxPtr = std::unique_ptr<EVP_MD_CTX, MdCtxDel>;
 using BioPtr = std::unique_ptr<BIO, BioDel>;
 using SigPtr = std::unique_ptr<ECDSA_SIG, SigDel>;
 
+// Strict: the whole DER must be consumed (no trailing bytes) and re-encode to the same bytes, so
+// one key has exactly one accepted encoding and therefore exactly one fingerprint.
 PkeyPtr load_spki(const std::string& spki_b64) {
     Bytes der;
     if (!base64_decode(spki_b64, der) || der.empty()) return nullptr;
     const unsigned char* p = der.data();
-    return PkeyPtr(d2i_PUBKEY(nullptr, &p, static_cast<long>(der.size())));
+    PkeyPtr key(d2i_PUBKEY(nullptr, &p, static_cast<long>(der.size())));
+    if (!key || p != der.data() + der.size()) return nullptr;
+    int n = i2d_PUBKEY(key.get(), nullptr);
+    if (n != static_cast<int>(der.size())) return nullptr;
+    Bytes again(static_cast<size_t>(n));
+    unsigned char* q = again.data();
+    if (i2d_PUBKEY(key.get(), &q) != n || again != der) return nullptr;
+    return key;
 }
 
 }  // namespace
@@ -35,7 +47,8 @@ PkeyPtr load_spki(const std::string& spki_b64) {
 Bytes sha256(const void* data, size_t len) {
     Bytes out(32);
     unsigned int n = 0;
-    EVP_Digest(data, len, out.data(), &n, EVP_sha256(), nullptr);
+    if (EVP_Digest(data, len, out.data(), &n, EVP_sha256(), nullptr) != 1 || n != 32)
+        throw std::runtime_error("SHA-256 failed");  // never return a silent all-zero digest
     return out;
 }
 
@@ -107,16 +120,20 @@ KeyPair generate_p256() {
     if (!pkey) throw std::runtime_error("EC key generation failed");
 
     BioPtr bio(BIO_new(BIO_s_mem()));
-    PEM_write_bio_PrivateKey(bio.get(), pkey.get(), nullptr, nullptr, 0, nullptr, nullptr);
+    if (!bio || PEM_write_bio_PrivateKey(bio.get(), pkey.get(), nullptr, nullptr, 0, nullptr, nullptr) != 1)
+        throw std::runtime_error("cannot serialise the private key");
     char* data = nullptr;
     long len = BIO_get_mem_data(bio.get(), &data);
+    if (len <= 0 || !data) throw std::runtime_error("cannot serialise the private key");
 
     KeyPair kp;
     kp.private_pem.assign(data, static_cast<size_t>(len));
+    OPENSSL_cleanse(data, static_cast<size_t>(len));
     int dlen = i2d_PUBKEY(pkey.get(), nullptr);
+    if (dlen <= 0) throw std::runtime_error("cannot serialise the public key");
     Bytes der(static_cast<size_t>(dlen));
     unsigned char* p = der.data();
-    i2d_PUBKEY(pkey.get(), &p);
+    if (i2d_PUBKEY(pkey.get(), &p) != dlen) throw std::runtime_error("cannot serialise the public key");
     kp.public_spki_b64 = base64_encode(der);
     return kp;
 }
@@ -160,9 +177,10 @@ bool verify_p256(const std::string& spki_b64, const std::string& msg, const std:
         return false;
     }
     int dlen = i2d_ECDSA_SIG(sig.get(), nullptr);
+    if (dlen <= 0) return false;
     Bytes der(static_cast<size_t>(dlen));
     unsigned char* q = der.data();
-    i2d_ECDSA_SIG(sig.get(), &q);
+    if (i2d_ECDSA_SIG(sig.get(), &q) != dlen) return false;
 
     MdCtxPtr ctx(EVP_MD_CTX_new());
     if (EVP_DigestVerifyInit(ctx.get(), nullptr, EVP_sha256(), nullptr, pkey.get()) != 1) return false;
@@ -176,6 +194,25 @@ std::string fingerprint(const std::string& spki_b64) {
     return sha256_hex(der);
 }
 
+std::string canonical_spki(const std::string& spki_b64) {
+    PkeyPtr key = load_spki(spki_b64);
+    if (!key) return "";
+    Bytes der;
+    base64_decode(spki_b64, der);  // load_spki proved it decodes and is already canonical DER
+    return base64_encode(der);     // canonical base64 text (no whitespace)
+}
+
+Bytes public_point(const std::string& spki_b64) {
+    if (!is_p256_spki(spki_b64)) return {};
+    PkeyPtr key = load_spki(spki_b64);
+    size_t len = 0;
+    if (!key || EVP_PKEY_get_octet_string_param(key.get(), "pub", nullptr, 0, &len) != 1) return {};
+    Bytes out(len);
+    if (EVP_PKEY_get_octet_string_param(key.get(), "pub", out.data(), out.size(), &len) != 1) return {};
+    out.resize(len);
+    return out;
+}
+
 bool is_p256_spki(const std::string& spki_b64) {
     PkeyPtr pkey = load_spki(spki_b64);
     if (!pkey || !EVP_PKEY_is_a(pkey.get(), "EC")) return false;
@@ -184,6 +221,100 @@ bool is_p256_spki(const std::string& spki_b64) {
     if (EVP_PKEY_get_utf8_string_param(pkey.get(), "group", group, sizeof(group), &glen) != 1) return false;
     std::string g(group, glen);
     return g == "prime256v1" || g == "P-256";
+}
+
+Bytes random_bytes(size_t n) {
+    Bytes out(n);
+    if (n && RAND_bytes(out.data(), static_cast<int>(n)) != 1) throw std::runtime_error("RAND_bytes failed");
+    return out;
+}
+
+namespace {
+
+constexpr const char* kSealTag = "enc:v1";
+struct CipherDel { void operator()(EVP_CIPHER_CTX* p) const { EVP_CIPHER_CTX_free(p); } };
+using CipherPtr = std::unique_ptr<EVP_CIPHER_CTX, CipherDel>;
+
+// scrypt(passphrase, salt) -> 32-byte AES key. N=2^15, r=8, p=1 (~32 MiB, ~0.1 s): slow enough to
+// make offline guessing of the passphrase expensive, fast enough to unlock 20 node keys at startup.
+bool derive_key(const std::string& passphrase, const Bytes& salt, unsigned char key[32]) {
+    return EVP_PBE_scrypt(passphrase.data(), passphrase.size(), salt.data(), salt.size(), 1ULL << 15, 8, 1,
+                          64ULL * 1024 * 1024, key, 32) == 1;
+}
+
+std::vector<std::string> split(const std::string& s, char sep) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    for (;;) {
+        size_t p = s.find(sep, start);
+        out.push_back(s.substr(start, p == std::string::npos ? std::string::npos : p - start));
+        if (p == std::string::npos) return out;
+        start = p + 1;
+    }
+}
+
+}  // namespace
+
+bool is_sealed(const std::string& s) { return s.rfind(std::string(kSealTag) + ":", 0) == 0; }
+
+std::string seal_secret(const std::string& plaintext, const std::string& passphrase) {
+    Bytes salt = random_bytes(16), iv = random_bytes(12);
+    unsigned char key[32];
+    if (!derive_key(passphrase, salt, key)) throw std::runtime_error("scrypt failed");
+
+    CipherPtr ctx(EVP_CIPHER_CTX_new());
+    Bytes ct(plaintext.size() + 16), tag(16);
+    int len = 0, total = 0;
+    bool ok = ctx && EVP_EncryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
+              EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
+              EVP_EncryptInit_ex(ctx.get(), nullptr, nullptr, key, iv.data()) == 1 &&
+              EVP_EncryptUpdate(ctx.get(), nullptr, &len, reinterpret_cast<const unsigned char*>(kSealTag),
+                                static_cast<int>(std::strlen(kSealTag))) == 1 &&
+              EVP_EncryptUpdate(ctx.get(), ct.data(), &len, reinterpret_cast<const unsigned char*>(plaintext.data()),
+                                static_cast<int>(plaintext.size())) == 1;
+    total = len;
+    ok = ok && EVP_EncryptFinal_ex(ctx.get(), ct.data() + total, &len) == 1;
+    total += len;
+    ok = ok && EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, 16, tag.data()) == 1;
+    OPENSSL_cleanse(key, sizeof(key));
+    if (!ok) throw std::runtime_error("AES-256-GCM encryption failed");
+    ct.resize(static_cast<size_t>(total));
+    return std::string(kSealTag) + ":" + base64_encode(salt) + ":" + base64_encode(iv) + ":" + base64_encode(ct) +
+           ":" + base64_encode(tag);
+}
+
+bool open_secret(const std::string& sealed, const std::string& passphrase, std::string& out) {
+    if (!is_sealed(sealed)) return false;
+    auto parts = split(sealed.substr(std::strlen(kSealTag) + 1), ':');
+    if (parts.size() != 4) return false;
+    Bytes salt, iv, ct, tag;
+    if (!base64_decode(parts[0], salt) || !base64_decode(parts[1], iv) || !base64_decode(parts[2], ct) ||
+        !base64_decode(parts[3], tag) || salt.size() != 16 || iv.size() != 12 || tag.size() != 16)
+        return false;
+    unsigned char key[32];
+    if (!derive_key(passphrase, salt, key)) return false;
+
+    CipherPtr ctx(EVP_CIPHER_CTX_new());
+    Bytes pt(ct.size() + 16);
+    int len = 0, total = 0;
+    bool ok = ctx && EVP_DecryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
+              EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
+              EVP_DecryptInit_ex(ctx.get(), nullptr, nullptr, key, iv.data()) == 1 &&
+              EVP_DecryptUpdate(ctx.get(), nullptr, &len, reinterpret_cast<const unsigned char*>(kSealTag),
+                                static_cast<int>(std::strlen(kSealTag))) == 1 &&
+              EVP_DecryptUpdate(ctx.get(), pt.data(), &len, ct.data(), static_cast<int>(ct.size())) == 1;
+    total = len;
+    ok = ok && EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, 16, tag.data()) == 1 &&
+         EVP_DecryptFinal_ex(ctx.get(), pt.data() + total, &len) == 1;  // fails if the tag doesn't match
+    OPENSSL_cleanse(key, sizeof(key));
+    if (!ok) {
+        OPENSSL_cleanse(pt.data(), pt.size());
+        return false;
+    }
+    total += len;
+    out.assign(reinterpret_cast<const char*>(pt.data()), static_cast<size_t>(total));
+    OPENSSL_cleanse(pt.data(), pt.size());
+    return true;
 }
 
 }  // namespace crypto

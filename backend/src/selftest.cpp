@@ -1,4 +1,5 @@
 // Offline checks for the cryptographic core. Run: build/ledger_selftest
+#include <cctype>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -6,6 +7,7 @@
 #include "chain.h"
 #include "confidence.h"
 #include "crypto.h"
+#include "zk.h"
 
 static int failures = 0;
 static void check(bool ok, const char* what) {
@@ -26,6 +28,18 @@ int main() {
     crypto::Bytes in = {0, 1, 2, 250, 251, 252, 253}, out;
     check(crypto::base64_decode(crypto::base64_encode(in), out) && out == in, "base64 round trip");
 
+    // SPKI parsing is strict: trailing bytes or non-canonical base64 do not make a "new" key.
+    {
+        auto k = crypto::generate_p256();
+        crypto::Bytes der;
+        crypto::base64_decode(k.public_spki_b64, der);
+        crypto::Bytes padded = der;
+        padded.push_back(0);
+        check(!crypto::is_p256_spki(crypto::base64_encode(padded)), "SPKI with trailing bytes rejected");
+        check(crypto::canonical_spki(k.public_spki_b64) == k.public_spki_b64, "canonical_spki is idempotent");
+        check(crypto::public_point(k.public_spki_b64).size() == 65, "public_point returns the uncompressed point");
+    }
+
     // ECDSA P-256 sign / verify
     auto kp = crypto::generate_p256();
     std::string msg = "v1|1|abc|code|0.6000|def|APPROVED|x|fpr|1";
@@ -34,6 +48,54 @@ int main() {
     check(crypto::verify_p256(kp.public_spki_b64, msg, sig), "ECDSA verify valid signature");
     check(!crypto::verify_p256(kp.public_spki_b64, msg + "x", sig), "ECDSA reject modified message");
     check(crypto::is_p256_spki(kp.public_spki_b64), "SPKI detected as P-256");
+
+    // Secrets at rest: scrypt + AES-256-GCM
+    {
+        std::string sealed = crypto::seal_secret(kp.private_pem, "correct horse battery");
+        std::string back;
+        check(crypto::is_sealed(sealed) && sealed.find("PRIVATE KEY") == std::string::npos,
+              "seal_secret: output is tagged and contains no plaintext");
+        check(crypto::open_secret(sealed, "correct horse battery", back) && back == kp.private_pem,
+              "open_secret: right passphrase recovers the key");
+        check(!crypto::open_secret(sealed, "wrong passphrase!!", back), "open_secret: wrong passphrase rejected");
+        std::string tampered = sealed;
+        char& ch = tampered[tampered.size() - 30];
+        ch = (ch == 'A') ? 'B' : 'A';
+        check(!crypto::open_secret(tampered, "correct horse battery", back), "open_secret: tampered blob rejected (GCM tag)");
+        check(crypto::seal_secret("x", "p") != crypto::seal_secret("x", "p"), "seal_secret: random salt/iv per call");
+    }
+
+    // Zero-knowledge proof of knowledge (Schnorr NIZK over P-256)
+    {
+        zk::Proof pf;
+        const std::string ctx = "register|Ana|0123abcd";
+        check(zk::prove_from_pem(kp.private_pem, ctx, pf) && pf.R_hex.size() == 130 && pf.s_hex.size() == 64,
+              "zk: prover produces (R, s)");
+        check(zk::verify(kp.public_spki_b64, pf, ctx), "zk: completeness (honest proof verifies)");
+        check(!zk::verify(kp.public_spki_b64, pf, ctx + "x"), "zk: proof bound to its context (replay elsewhere fails)");
+        auto other = crypto::generate_p256();
+        check(!zk::verify(other.public_spki_b64, pf, ctx), "zk: proof does not verify for another public key");
+        zk::Proof bad = pf;
+        bad.s_hex[63] = bad.s_hex[63] == '0' ? '1' : '0';
+        check(!zk::verify(kp.public_spki_b64, bad, ctx), "zk: modified s rejected");
+        bad = pf;
+        bad.s_hex = std::string(64, '0');
+        check(!zk::verify(kp.public_spki_b64, bad, ctx), "zk: s = 0 rejected");
+        bad = pf;
+        bad.R_hex[129] = bad.R_hex[129] == '0' ? '1' : '0';  // y no longer matches x -> off the curve
+        check(!zk::verify(kp.public_spki_b64, bad, ctx), "zk: R off the curve rejected");
+        zk::Proof pf2;
+        zk::prove_from_pem(kp.private_pem, ctx, pf2);
+        check(pf2.R_hex != pf.R_hex && zk::verify(kp.public_spki_b64, pf2, ctx), "zk: fresh randomness per proof");
+        check(zk::challenge_hex(kp.public_spki_b64, pf.R_hex, ctx).size() == 64, "zk: transcript challenge c exposed");
+        // Non-canonical encodings of the same proof are refused (one proof, one byte string).
+        bad = pf;
+        for (auto& ch : bad.s_hex) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        check(bad.s_hex == pf.s_hex || !zk::verify(kp.public_spki_b64, bad, ctx), "zk: upper-case s rejected (canonical hex only)");
+        bad = pf;
+        bad.R_hex = "02" + pf.R_hex.substr(2, 64);  // compressed form of (maybe) another point
+        check(!zk::verify(kp.public_spki_b64, bad, ctx), "zk: compressed R rejected (uncompressed only)");
+    }
 
     // Canonical tx round trip
     chain::TxFields f{42, std::string(64, 'a'), "code", "0.6123", std::string(64, 'b'), "APPROVED",
@@ -46,7 +108,12 @@ int main() {
     std::string a = crypto::sha256_hex(std::string("a")), b = crypto::sha256_hex(std::string("b"));
     check(chain::merkle_root({a}) == a, "merkle single leaf");
     check(chain::merkle_root({a, b}) != chain::merkle_root({b, a}), "merkle order sensitive");
-    check(chain::merkle_root({a, b, a}) == chain::merkle_root({a, b, a, a}), "merkle odd duplication");
+    // Bitcoin-style odd duplication makes [a,b,a] and [a,b,a,a] share a root (CVE-2012-2459 shape).
+    // That is harmless here ONLY because check_block rejects a block that repeats a tx_id; this
+    // test documents the property that rule relies on.
+    check(chain::merkle_root({a, b, a}) == chain::merkle_root({a, b, a, a}),
+          "merkle odd duplication (duplicates are rejected by check_block)");
+    check(chain::merkle_root({a, "not-hex"}).empty(), "merkle rejects a malformed leaf");
 
     // Genesis header hashes deterministically (sanity check for canonical_header/block_hash).
     chain::BlockHeader h = chain::genesis_header();
@@ -114,17 +181,28 @@ int main() {
         check(V == 0 || 3 * (V - 1) < 2 * total, "quorum_threshold is the smallest such V");
     }
 
-    // PoS redraw termination: the eligible pool strictly shrinks by one on every rejection
-    // (the slashed proposer is removed), so a round settles (sealed or pool exhausted) in at
-    // most N attempts -- simulate the bookkeeping directly.
+    // Every lottery ticket must be a positive bet: a table containing a zero or negative stake is
+    // refused as a whole (callers pass only the bets > 0 they locked), never silently drawn from.
+    check(chain::select_proposer({{"z", 0}, {"y", 5}}, "ab", 1, 0).empty(), "select_proposer: zero-stake ticket refused");
+    check(chain::select_proposer({{"n", -5}}, "ab", 1, 0).empty(), "select_proposer: negative stake refused");
+
+    // Domain-separated signing messages (audit BE-1): a proposal signature is never a valid vote,
+    // and every PoS field is committed.
     {
-        int pool_size = 12;
-        int attempts = 0;
-        while (pool_size > 0 && attempts < 1000) {
-            --pool_size;  // worst case: every draw is dishonest and gets slashed
-            ++attempts;
-        }
-        check(attempts <= 12, "PoS redraw terminates within the initial pool size");
+        std::vector<chain::StakeEntry> s1 = {{"b", 20}, {"a", 10}}, s2 = {{"a", 10}, {"b", 20}}, s3 = {{"a", 11}, {"b", 20}};
+        check(chain::snapshot_root(s1) == chain::snapshot_root(s2), "snapshot_root ignores entry order");
+        check(chain::snapshot_root(s1) != chain::snapshot_root(s3), "snapshot_root commits to every stake");
+        std::string h(64, 'e');
+        std::string root = chain::snapshot_root(s1);
+        std::string prop = chain::proposal_message(h, "pos", root, 0, 30);
+        std::string vote = chain::vote_message(h, "a", 10, root, 0, 30);
+        check(prop != vote && prop.rfind("propose|", 0) == 0 && vote.rfind("vote|", 0) == 0,
+              "proposal and vote messages are domain-separated");
+        check(chain::proposal_message(h, "pos", root, 1, 30) != prop, "proposal message commits to the attempt");
+        check(chain::vote_message(h, "a", 11, root, 0, 30) != vote, "vote message commits to the voter's stake");
+        auto kp2 = crypto::generate_p256();
+        std::string psig = crypto::sign_p256(kp2.private_pem, prop);
+        check(!crypto::verify_p256(kp2.public_spki_b64, vote, psig), "a proposal signature does not verify as a vote");
     }
 
     // PoS vote-set validation (the casos "voto de un nodo que no es validador o que vota dos
@@ -147,6 +225,10 @@ int main() {
         check(!bad_total.empty(), "vote set: total_stake not matching the snapshot is rejected");
         auto bad_sum = chain::check_vote_set(snap, {{"a", 10}, {"b", 10}}, 30, 30);
         check(!bad_sum.empty(), "vote set: quorum_stake not matching the votes is rejected");
+        check(!chain::check_vote_set({}, {}, 0, 0).empty(), "vote set: empty snapshot is rejected");
+        check(!chain::check_vote_set({{"a", 10}, {"a", 10}}, {{"a", 10}}, 20, 10).empty(),
+              "vote set: duplicate validator in the snapshot is rejected");
+        check(!chain::check_vote_set({{"a", 0}, {"b", 0}}, {}, 0, 0).empty(), "vote set: zero total stake is rejected");
         check(chain::kMinDifficultyHexZeros >= 1, "PoW difficulty floor is at least 1 hex zero");
     }
 
@@ -161,7 +243,9 @@ int main() {
         Metrics low{"data_pipeline", 0.9, 0.1, 50, false};
         check(re.classify(low).category == "LOW", "rules: failing tests -> LOW");
     } else {
-        std::printf("[SKIP] rules (%s) - run from backend/\n", err.c_str());
+        // Not silently skipped: a green run must mean the rules engine was actually tested.
+        std::printf("[FAIL] rules (%s) - run ledger_selftest from backend/\n", err.c_str());
+        ++failures;
     }
 
     std::printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");

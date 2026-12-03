@@ -5,21 +5,67 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
+#include <set>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <iostream>
+#include <limits>
 #include <type_traits>
 
 #include "crypto.h"
+#include "zk.h"
 
 using nlohmann::json;
 
 namespace {
 
 // The guide fixes the valid node-count range at 10-20; it is not meant to be configurable.
-constexpr int kMinNodes = 10;
-constexpr int kMaxNodes = 20;
+constexpr int kMinNodes = chain::kMinNodes;
+constexpr int kMaxNodes = chain::kMaxNodes;
 constexpr int kMinDifficulty = 1;
 constexpr int kMaxDifficulty = 6;  // hex zero digits
+
+// Single-use challenges for the zero-knowledge proofs (see zk.h). A proof's context embeds one,
+// so a captured proof cannot be replayed: the challenge is consumed the first time it is used,
+// valid or not, and expires after kChallengeTtlMs.
+constexpr int64_t kChallengeTtlMs = 5 * 60 * 1000;
+constexpr size_t kMaxOpenChallenges = 10000;
+
+class ChallengeStore {
+public:
+    // Returns "" when too many challenges are open (bounded memory).
+    std::string issue(int64_t now) {
+        std::string c = crypto::to_hex(crypto::random_bytes(32));
+        std::lock_guard<std::mutex> g(mu_);
+        for (auto it = open_.begin(); it != open_.end();)  // drop expired ones
+            it = (it->second < now) ? open_.erase(it) : std::next(it);
+        if (open_.size() >= kMaxOpenChallenges) return "";  // caller answers 429
+        open_[c] = now + kChallengeTtlMs;
+        return c;
+    }
+    // True iff `c` was issued, is unexpired and unused. Consumes it either way.
+    bool consume(const std::string& c, int64_t now) {
+        std::lock_guard<std::mutex> g(mu_);
+        auto it = open_.find(c);
+        if (it == open_.end()) return false;
+        bool ok = it->second >= now;
+        open_.erase(it);
+        return ok;
+    }
+
+private:
+    std::mutex mu_;
+    std::map<std::string, int64_t> open_;
+};
+
+// Parses {"R": hex, "s": hex, "challenge": hex} from a request body field.
+struct ZkInput {
+    zk::Proof proof;
+    std::string challenge;
+};
 
 struct HttpError : std::runtime_error {
     int status;
@@ -60,11 +106,27 @@ template <typename T>
 T field(const json& j, const char* key) {
     if (!j.contains(key) || j[key].is_null()) throw HttpError(400, std::string("missing field: ") + key);
     require_type<T>(j[key], key);
+    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+        // Range-check BEFORE narrowing: get<int>() would silently truncate 4294967306 to 10.
+        const json& v = j[key];
+        bool in_range = v.is_number_unsigned()
+                            ? v.get<uint64_t>() <= static_cast<uint64_t>(std::numeric_limits<T>::max())
+                            : (v.get<int64_t>() >= static_cast<int64_t>(std::numeric_limits<T>::min()) &&
+                               v.get<int64_t>() <= static_cast<int64_t>(std::numeric_limits<T>::max()));
+        if (!in_range) throw HttpError(400, std::string("value out of range for field: ") + key);
+    }
+    T out;
     try {
-        return j[key].get<T>();
+        out = j[key].get<T>();
     } catch (...) {
         throw HttpError(400, std::string("invalid type for field: ") + key);
     }
+    if constexpr (std::is_same_v<T, std::string>) {
+        // libpq text parameters stop at the first NUL: the stored value would differ from the one
+        // that was hashed/signed (and poison the mempool). No field of this API needs one.
+        if (out.find('\0') != std::string::npos) throw HttpError(400, std::string("field contains a NUL byte: ") + key);
+    }
+    return out;
 }
 
 // Optional field: absent or null -> `def`; present with the wrong type -> 400 (never a 500).
@@ -102,16 +164,24 @@ httplib::Server::Handler wrap(F fn) {
             if (!e.extra.is_null()) j["details"] = e.extra;
             send(res, j, e.status);
         } catch (const DbError& e) {
-            send(res, {{"error", std::string("database: ") + e.what()}}, 500);
+            // Unique violations are a client conflict; anything else is a server fault. The raw
+            // Postgres message (constraint names, DETAIL values) goes to the server log only.
+            if (e.sqlstate == "23505") {
+                send(res, {{"error", "conflict: that record already exists"}}, 409);
+            } else if (e.sqlstate.rfind("22", 0) == 0) {
+                send(res, {{"error", "invalid value for the database (data exception)"}}, 400);
+            } else {
+                std::cerr << "[db error] " << req.method << " " << req.path << ": " << e.what() << std::endl;
+                send(res, {{"error", "internal database error"}}, 500);
+            }
         } catch (const json::exception& e) {
             // A malformed/mistyped client payload that slipped past a handler's own checks.
             send(res, {{"error", std::string("malformed request: ") + e.what()}}, 400);
-        } catch (const std::out_of_range&) {
-            send(res, {{"error", "numeric value out of range"}}, 400);
-        } catch (const std::invalid_argument&) {
-            send(res, {{"error", "invalid numeric value"}}, 400);
         } catch (const std::exception& e) {
-            send(res, {{"error", e.what()}}, 500);
+            // Client input is validated explicitly (field/opt/path_id throw HttpError), so anything
+            // else -- including std::out_of_range from server-side parsing -- is a server fault.
+            std::cerr << "[error] " << req.method << " " << req.path << ": " << e.what() << std::endl;
+            send(res, {{"error", "internal error"}}, 500);
         }
     };
 }
@@ -209,10 +279,27 @@ json block_json(const BlockRow& b) {
 void register_routes(httplib::Server& svr, AppContext& ctx) {
     Db& db = ctx.db;
 
-    svr.set_default_headers({{"Access-Control-Allow-Origin", "*"},
-                             {"Access-Control-Allow-Headers", "Content-Type"},
-                             {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"}});
-    svr.Options(R"(/api/.*)", [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
+    // No CORS: the UI is served from this same origin (or proxied by Vite), so other websites get no
+    // access. POSTs must be application/json, which a cross-site page can only send after a CORS
+    // preflight -- which this server never approves. While bound to loopback, the Host header must
+    // name loopback too (blocks DNS-rebinding pages that resolve their own name to 127.0.0.1).
+    svr.set_pre_routing_handler([host = ctx.server_host](const httplib::Request& req, httplib::Response& res) {
+        if (req.path.rfind("/api/", 0) != 0) return httplib::Server::HandlerResponse::Unhandled;
+        bool loopback_bind = host == "127.0.0.1" || host == "localhost" || host == "::1";
+        if (loopback_bind) {
+            std::string h = req.get_header_value("Host");
+            std::string name = h.substr(0, h[0] == '[' ? h.find(']') + 1 : h.find(':'));
+            if (name != "127.0.0.1" && name != "localhost" && name != "[::1]") {
+                send(res, {{"error", "forbidden host"}}, 403);
+                return httplib::Server::HandlerResponse::Handled;
+            }
+        }
+        if (req.method == "POST" && req.get_header_value("Content-Type").rfind("application/json", 0) != 0) {
+            send(res, {{"error", "POST requests must use Content-Type: application/json"}}, 415);
+            return httplib::Server::HandlerResponse::Handled;
+        }
+        return httplib::Server::HandlerResponse::Unhandled;
+    });
 
     // ---------------- meta ----------------
     svr.Get("/api/health", wrap([&](const httplib::Request&, httplib::Response& res) {
@@ -274,14 +361,18 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
                  if (!ctx.rules.valid_artifact_type(type)) throw HttpError(400, "unknown artifact_type: " + type);
 
                  crypto::Bytes content;
-                 if (b.contains("content_b64") && b["content_b64"].is_string()) {
-                     if (!crypto::base64_decode(b["content_b64"].get<std::string>(), content))
-                         throw HttpError(400, "content_b64 is not valid base64");
-                 } else if (b.contains("content_text") && b["content_text"].is_string()) {
+                 std::string b64 = opt<std::string>(b, "content_b64", "");
+                 bool has_b64 = b.contains("content_b64") && !b["content_b64"].is_null();
+                 bool has_text = b.contains("content_text") && !b["content_text"].is_null();
+                 if (has_b64 == has_text) throw HttpError(400, "provide exactly one of content_b64 or content_text");
+                 if (has_b64) {
+                     if (!crypto::base64_decode(b64, content)) throw HttpError(400, "content_b64 is not valid base64");
+                 } else {
+                     // content_text may legitimately contain any character, NUL included: it is
+                     // stored as bytea (binary parameter), so read it without the NUL check.
+                     require_type<std::string>(b["content_text"], "content_text");
                      std::string t = b["content_text"].get<std::string>();
                      content.assign(t.begin(), t.end());
-                 } else {
-                     throw HttpError(400, "provide content_b64 or content_text");
                  }
                  if (content.empty()) throw HttpError(400, "artifact content is empty");
 
@@ -352,33 +443,129 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
                 send(res, arr);
             }));
 
+    // ---------------- zero-knowledge proofs ----------------
+    // Shared by the handlers below; captured BY VALUE (a shared_ptr) since handlers outlive this frame.
+    auto challenges = std::make_shared<ChallengeStore>();
+    auto read_zk = [](const json& b) {
+        if (!b.contains("zk_proof") || !b["zk_proof"].is_object())
+            throw HttpError(400, "missing zk_proof: a zero-knowledge proof of possession of the private key is required");
+        const json& z = b["zk_proof"];
+        ZkInput in;
+        in.proof.R_hex = field<std::string>(z, "R");
+        in.proof.s_hex = field<std::string>(z, "s");
+        in.challenge = field<std::string>(z, "challenge");
+        return in;
+    };
+
+    svr.Post("/api/zk/challenge", wrap([challenges](const httplib::Request&, httplib::Response& res) {
+                 std::string c = challenges->issue(now_ms());
+                 if (c.empty()) throw HttpError(429, "too many open ZK challenges, retry later");
+                 send(res, {{"challenge", c}, {"expires_in_ms", kChallengeTtlMs},
+                            {"domain", zk::kDomain}},
+                      201);
+             }));
+
     // ---------------- auditors ----------------
-    svr.Post("/api/auditors", wrap([&](const httplib::Request& req, httplib::Response& res) {
+    // Registration requires a Schnorr NIZK proving the caller knows the private key behind
+    // public_key_spki (context "register|<name>|<challenge>"). Without it anyone could register a
+    // public key copied from someone else and claim it as their identity.
+    svr.Post("/api/auditors", wrap([&, challenges, read_zk](const httplib::Request& req, httplib::Response& res) {
                  json b = body(req);
                  std::string name = field<std::string>(b, "name");
                  std::string spki = field<std::string>(b, "public_key_spki");
                  if (name.empty() || name.size() > 100) throw HttpError(400, "name must be 1-100 chars");
                  if (!crypto::is_p256_spki(spki)) throw HttpError(400, "public_key_spki must be an ECDSA P-256 key");
+                 // One key, one text form, one fingerprint (no whitespace/trailing-byte variants).
+                 spki = crypto::canonical_spki(spki);
+                 if (spki.empty()) throw HttpError(400, "public_key_spki is not canonical DER");
+                 ZkInput z = read_zk(b);
+                 if (!challenges->consume(z.challenge, now_ms()))
+                     throw HttpError(400, "zk_proof challenge unknown, expired or already used");
+                 std::string context = "register|" + name + "|" + z.challenge;
+                 if (!zk::verify(spki, z.proof, context))
+                     throw HttpError(400, "zero-knowledge proof of key possession is invalid");
                  std::string fpr = crypto::fingerprint(spki);
                  auto l = db.lock();
+                 // A key registered again keeps its name, but gets the (fresh, valid) proof recorded
+                 // if it had none (auditors registered before ZK proofs existed).
+                 Result existing = db.exec("SELECT name, zk_s FROM auditors WHERE fingerprint = $1", {fpr});
+                 bool created = existing.rows() == 0;
+                 // An existing key keeps its name; re-registering under ANOTHER name is refused (the
+                 // stored proof is bound to the original name). A key registered before ZK proofs
+                 // existed gets this fresh proof (re-made for its stored name) recorded.
+                 if (!created && existing.str(0, "name") != name)
+                     throw HttpError(409, "this key is already registered as '" + existing.str(0, "name") + "'");
                  Result r = db.exec(
-                     "INSERT INTO auditors (name, public_key_spki, fingerprint) VALUES ($1,$2,$3) "
-                     "ON CONFLICT (public_key_spki) DO UPDATE SET name = auditors.name "
-                     "RETURNING id, name, fingerprint",
-                     {name, spki, fpr});
-                 send(res, {{"id", r.i64(0, "id")}, {"name", r.str(0, "name")}, {"fingerprint", r.str(0, "fingerprint")}},
-                      201);
+                     "INSERT INTO auditors (name, public_key_spki, fingerprint, zk_r, zk_s, zk_context) "
+                     "VALUES ($1,$2,$3,$4,$5,$6) "
+                     "ON CONFLICT (fingerprint) DO UPDATE SET "
+                     "  zk_r = coalesce(auditors.zk_r, EXCLUDED.zk_r), zk_s = coalesce(auditors.zk_s, EXCLUDED.zk_s), "
+                     "  zk_context = coalesce(auditors.zk_context, EXCLUDED.zk_context) "
+                     "RETURNING id, name, fingerprint, zk_r, zk_context",
+                     {name, spki, fpr, z.proof.R_hex, z.proof.s_hex, context});
+                 // Report the proof that is actually STORED (and that check_block will verify).
+                 std::string stored_ctx = r.str(0, "zk_context");
+                 send(res,
+                      {{"id", r.i64(0, "id")},
+                       {"name", r.str(0, "name")},
+                       {"fingerprint", r.str(0, "fingerprint")},
+                       {"created", created},
+                       {"zk", {{"verified", true},
+                               {"context", stored_ctx},
+                               {"c", zk::challenge_hex(spki, r.str(0, "zk_r"), stored_ctx)}}}},
+                      created ? 201 : 200);
              }));
+
+    // Zero-knowledge identity check ("login"): the reviewer proves, again and with a fresh
+    // challenge, that it holds the key of auditor :id -- without signing anything or revealing
+    // the key. Answers 200 with the full transcript either way, so the UI can show why it failed.
+    svr.Post(R"(/api/auditors/(\d+)/prove)",
+             wrap([&, challenges, read_zk](const httplib::Request& req, httplib::Response& res) {
+                 int64_t id = path_id(req.matches[1]);  // auditors.id is INTEGER: larger ids are a 404
+                 json b = body(req);
+                 ZkInput z = read_zk(b);
+                 Result a = db.exec("SELECT name, public_key_spki FROM auditors WHERE id = $1", {id});
+                 if (a.rows() == 0) throw HttpError(404, "auditor not registered");
+                 bool fresh = challenges->consume(z.challenge, now_ms());
+                 std::string spki = a.str(0, "public_key_spki");
+                 std::string context = "login|" + std::to_string(id) + "|" + z.challenge;
+                 bool valid = fresh && zk::verify(spki, z.proof, context);
+                 std::string reason = !fresh ? "challenge unknown, expired or already used (replay)"
+                                      : valid ? "s*G == R + c*Q"
+                                              : "s*G != R + c*Q: the prover does not know the private key";
+                 ctx.ledger.log_event("zk", "Prueba ZK de identidad del auditor '" + a.str(0, "name") + "': " +
+                                                (valid ? "válida" : "rechazada (" + reason + ")"));
+                 send(res, {{"valid", valid},
+                            {"reason", reason},
+                            {"auditor", a.str(0, "name")},
+                            {"transcript",
+                             {{"context", context},
+                              {"R", z.proof.R_hex},
+                              {"c", zk::challenge_hex(spki, z.proof.R_hex, context)},
+                              {"s", z.proof.s_hex}}}});
+             }));
+
+    // Lets a browser find the CURRENT id of its key (ids are not stable across database resets).
+    svr.Get(R"(/api/auditors/by-fingerprint/([0-9a-f]{64}))", wrap([&](const httplib::Request& req, httplib::Response& res) {
+                Result r = db.exec("SELECT id, name, fingerprint, (zk_s IS NOT NULL) AS zk FROM auditors WHERE fingerprint = $1",
+                                   {std::string(req.matches[1])});
+                if (r.rows() == 0) throw HttpError(404, "no auditor with that fingerprint");
+                send(res, {{"id", r.i64(0, "id")},
+                           {"name", r.str(0, "name")},
+                           {"fingerprint", r.str(0, "fingerprint")},
+                           {"zk_proof", r.str(0, "zk") == "t"}});
+            }));
 
     svr.Get("/api/auditors", wrap([&](const httplib::Request&, httplib::Response& res) {
                 Result r = db.exec(
-                    "SELECT a.id, a.name, a.fingerprint, count(t.tx_id) AS signed "
+                    "SELECT a.id, a.name, a.fingerprint, (a.zk_s IS NOT NULL) AS zk, count(t.tx_id) AS signed "
                     "FROM auditors a LEFT JOIN transactions t ON t.auditor_id = a.id GROUP BY a.id ORDER BY a.id");
                 json arr = json::array();
                 for (int i = 0; i < r.rows(); ++i)
                     arr.push_back({{"id", r.i64(i, "id")},
                                    {"name", r.str(i, "name")},
                                    {"fingerprint", r.str(i, "fingerprint")},
+                                   {"zk_proof", r.str(i, "zk") == "t"},
                                    {"signed", r.i64(i, "signed")}});
                 send(res, arr);
             }));
@@ -395,7 +582,11 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
 
                  if (decision != "APPROVED" && decision != "REJECTED")
                      throw HttpError(400, "decision must be APPROVED or REJECTED");
-                 if (std::llabs(now_ms() - ts) > ctx.timestamp_skew_ms)
+                 if (auditor_id <= 0 || auditor_id > std::numeric_limits<int32_t>::max())
+                     throw HttpError(404, "auditor not registered");
+                 // Written so that no subtraction can overflow, whatever ts the client sends.
+                 int64_t now = now_ms();
+                 if (ts <= 0 || ts < now - ctx.timestamp_skew_ms || ts > now + ctx.timestamp_skew_ms)
                      throw HttpError(400, "timestamp outside allowed clock skew");
 
                  auto l = db.lock();
@@ -408,8 +599,16 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
                      throw HttpError(400, "only MEDIUM-confidence work requires a human signature");
                  if (w.str(0, "status") != "pending_review") throw HttpError(409, "work item already signed");
 
-                 Result a = db.exec("SELECT public_key_spki, fingerprint FROM auditors WHERE id = $1", {auditor_id});
+                 Result a = db.exec(
+                     "SELECT name, public_key_spki, fingerprint, zk_r, zk_s, zk_context FROM auditors WHERE id = $1",
+                     {auditor_id});
                  if (a.rows() == 0) throw HttpError(404, "auditor not registered");
+                 // Admission runs the same per-auditor checks as check_block, so a transaction that
+                 // could never be sealed cannot get into (and block) the mempool.
+                 if (a.is_null(0, "zk_s") ||
+                     !zk::verify(a.str(0, "public_key_spki"), {a.str(0, "zk_r"), a.str(0, "zk_s")}, a.str(0, "zk_context")) ||
+                     a.str(0, "zk_context").rfind("register|" + a.str(0, "name") + "|", 0) != 0)
+                     throw HttpError(403, "auditor has no valid zero-knowledge proof of key possession; register the key again");
 
                  chain::TxFields f;
                  f.work_item_id = work_id;
@@ -487,7 +686,8 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
                  if (n < kMinNodes || n > kMaxNodes)
                      throw HttpError(400, "count must be between " + std::to_string(kMinNodes) + " and " +
                                               std::to_string(kMaxNodes));
-                 if (stake < 0) throw HttpError(400, "stake must be >= 0");
+                 if (stake < 0 || stake > chain::kMaxStake)
+                     throw HttpError(400, "stake must be between 0 and " + std::to_string(chain::kMaxStake));
                  ctx.ledger.ensure_nodes(n, stake);
                  send(res, nodes_json(), 201);
              }));
@@ -538,26 +738,21 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
         return out;
     };
 
-    svr.Post(R"(/api/nodes/(\d+)/resync)", wrap([&ctx, deliver_chain](const httplib::Request& req, httplib::Response& res) {
-                 int id = path_id(req.matches[1]);
-                 auto out = deliver_chain(id, "valid");
-                 if (!out.accepted && out.reason == "node has no chain copy yet") throw HttpError(404, out.reason);
-                 BlockRow tip = ctx.ledger.tip();
-                 send(res, {{"accepted", out.accepted},
-                            {"reason", out.reason},
-                            {"nodes", ctx.network.status(tip.header.height, tip.hash)}});
+    // resync == receiving the valid reference chain.
+    auto deliver_and_reply = [&ctx, deliver_chain](int id, const std::string& kind, httplib::Response& res) {
+        auto out = deliver_chain(id, kind);
+        if (!out.accepted && out.reason == "node has no chain copy yet") throw HttpError(404, out.reason);
+        BlockRow tip = ctx.ledger.tip();
+        send(res, {{"accepted", out.accepted}, {"reason", out.reason}, {"nodes", ctx.network.status(tip.header.height, tip.hash)}});
+    };
+
+    svr.Post(R"(/api/nodes/(\d+)/resync)", wrap([deliver_and_reply](const httplib::Request& req, httplib::Response& res) {
+                 deliver_and_reply(path_id(req.matches[1]), "valid", res);
              }));
 
     svr.Post(R"(/api/nodes/(\d+)/receive-chain)",
-             wrap([&ctx, deliver_chain](const httplib::Request& req, httplib::Response& res) {
-                 int id = path_id(req.matches[1]);
-                 std::string kind = opt<std::string>(body(req), "kind", "valid");
-                 auto out = deliver_chain(id, kind);
-                 if (!out.accepted && out.reason == "node has no chain copy yet") throw HttpError(404, out.reason);
-                 BlockRow tip = ctx.ledger.tip();
-                 send(res, {{"accepted", out.accepted},
-                            {"reason", out.reason},
-                            {"nodes", ctx.network.status(tip.header.height, tip.hash)}});
+             wrap([deliver_and_reply](const httplib::Request& req, httplib::Response& res) {
+                 deliver_and_reply(path_id(req.matches[1]), opt<std::string>(body(req), "kind", "valid"), res);
              }));
 
     svr.Get("/api/rewards", wrap([&](const httplib::Request&, httplib::Response& res) {
@@ -594,11 +789,13 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
     // pide la sección 6 de la guía ("Registren eventos... en una bitácora visible").
     svr.Get("/api/events", wrap([&](const httplib::Request& req, httplib::Response& res) {
                 int limit = 50;
-                try {
-                    if (!req.get_param_value("limit").empty()) limit = std::stoi(req.get_param_value("limit"));
-                } catch (...) {
+                std::string lp = req.get_param_value("limit");
+                if (!lp.empty()) {
+                    if (lp.size() > 3 || lp.find_first_not_of("0123456789") != std::string::npos)
+                        throw HttpError(400, "limit must be an integer between 1 and 500");
+                    limit = std::stoi(lp);
                 }
-                limit = std::max(1, std::min(limit, 500));
+                if (limit < 1 || limit > 500) throw HttpError(400, "limit must be an integer between 1 and 500");
                 auto ts_expr = [](const char* col) {
                     return std::string("to_char(") + col + " AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')";
                 };
@@ -616,6 +813,8 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
                     if (outcome == "sealed") {
                         msg = (mode == "pow" ? "Bloque minado (PoW) #" : "Bloque sellado (PoS) #") +
                               rounds.str(i, "block_height") + " por " + proposer;
+                    } else if (outcome == "cancelled") {
+                        msg = "Ronda " + mode + " cancelada";
                     } else {
                         msg = "Ronda " + mode + " rechazada (" + outcome + "), proponente " + proposer;
                     }
@@ -728,19 +927,34 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
             wrap([&](const httplib::Request&, httplib::Response& res) { send(res, ctx.consensus.snapshot()); }));
 
     // Server-Sent Events: live consensus telemetry (fast while a round runs, slow when idle).
-    svr.Get("/api/consensus/stream", [&](const httplib::Request&, httplib::Response& res) {
+    // Each open stream occupies one of the 32 HTTP worker threads, so they are capped (the rest of
+    // the API must stay reachable) and each one ends after kSseMaxMs; EventSource reconnects by itself.
+    auto sse_open = std::make_shared<std::atomic<int>>(0);
+    svr.Get("/api/consensus/stream", [&ctx, sse_open](const httplib::Request&, httplib::Response& res) {
+        constexpr int kSseMaxStreams = 8;
+        constexpr int64_t kSseMaxMs = 5 * 60 * 1000;
+        if (sse_open->fetch_add(1) >= kSseMaxStreams) {
+            sse_open->fetch_sub(1);
+            send(res, {{"error", "too many live streams open; close other tabs"}}, 503);
+            return;
+        }
         res.set_header("Cache-Control", "no-cache");
         res.set_header("X-Accel-Buffering", "no");
-        res.set_chunked_content_provider("text/event-stream", [&](size_t, httplib::DataSink& sink) {
-            bool was_running = ctx.consensus.running();
-            std::string msg = "data: " + ctx.consensus.snapshot().dump() + "\n\n";
-            if (!sink.write(msg.data(), msg.size())) return false;
-            for (int i = 0; i < (was_running ? 2 : 10); ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                if (ctx.consensus.running() != was_running) break;
-            }
-            return sink.is_writable();
-        });
+        int64_t opened = now_ms();
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [&ctx, opened](size_t, httplib::DataSink& sink) {
+                if (now_ms() - opened > kSseMaxMs) return false;
+                bool was_running = ctx.consensus.running();
+                std::string msg = "data: " + ctx.consensus.snapshot().dump() + "\n\n";
+                if (!sink.write(msg.data(), msg.size())) return false;
+                for (int i = 0; i < (was_running ? 2 : 10); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    if (ctx.consensus.running() != was_running) break;
+                }
+                return sink.is_writable();
+            },
+            [sse_open](bool) { sse_open->fetch_sub(1); });
     });
 
     svr.Get("/api/rounds", wrap([&](const httplib::Request&, httplib::Response& res) {
@@ -803,8 +1017,16 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
     svr.Post("/api/demo/tamper", wrap([&](const httplib::Request& req, httplib::Response& res) {
                  json tb = body(req);
                  std::string kind = opt<std::string>(tb, "kind", "tx_decision");
-                 int b_node = static_cast<int>(opt<int64_t>(tb, "node_id", -1));
-                 auto l = db.lock();
+                 int b_node = opt<int>(tb, "node_id", -1);
+                 static const std::set<std::string> kKinds = {"tx_decision", "comment",       "artifact",
+                                                              "validator_signature", "node_copy", "reward_amount",
+                                                              "intermediate_block",  "block_hash", "zk_proof"};
+                 if (!kKinds.count(kind))
+                     throw HttpError(400,
+                                     "kind must be tx_decision | comment | artifact | validator_signature | "
+                                     "node_copy | reward_amount | intermediate_block | block_hash | zk_proof");
+                 // The log entry and the edit are one transaction: no log entry for an edit that failed.
+                 Db::Transaction dbtx(db);
                  json out = {{"kind", kind}};
                  if (kind == "node_copy") {
                      // Corrupts a block in the MIDDLE of one node's own copy (not the reference chain).
@@ -821,6 +1043,7 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
                                      " altered in its own copy; the node must now reject new blocks and invalid chains";
                      ctx.ledger.log_event("tamper", "Copia local del nodo #" + std::to_string(node_hit) +
                                                         " manipulada en el bloque #" + std::to_string(height_hit));
+                     dbtx.commit();
                      send(res, out);
                      return;
                  }
@@ -833,17 +1056,17 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
                      db.exec("UPDATE pow_rewards SET confirmed = false WHERE height = $1", {h});
                      out["target"] = "reward for block #" + h;
                      out["change"] = "reward confirmation flag falsified";
+                     ctx.ledger.log_event("tamper", "Recompensa del bloque #" + h + " marcada como no confirmada");
+                     dbtx.commit();
                      send(res, out);
                      return;
                  }
                  if (kind == "validator_signature") {
-                     Result b = db.exec(
-                         "SELECT height FROM blocks WHERE height > 0 ORDER BY height DESC LIMIT 1");
-                     if (b.rows() == 0) throw HttpError(409, "seal at least one block first");
-                     std::string h = b.str(0, "height");
+                     // The latest block that HAS votes (the tip may be a PoW block, which has none).
                      Result v = db.exec(
-                         "SELECT id, signature FROM block_votes WHERE block_height = $1 ORDER BY id LIMIT 1", {h});
-                     if (v.rows() == 0) throw HttpError(409, "that block has no recorded votes");
+                         "SELECT id, signature, block_height FROM block_votes ORDER BY block_height DESC, id LIMIT 1");
+                     if (v.rows() == 0) throw HttpError(409, "seal at least one PoS block first (no recorded votes)");
+                     std::string h = v.str(0, "block_height");
                      std::string vote_id = v.str(0, "id");
                      db.exec("INSERT INTO tamper_log (kind, target, original_text) VALUES ($1,$2,$3)",
                              {kind, vote_id, v.str(0, "signature")});
@@ -852,6 +1075,26 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
                              {vote_id});
                      out["target"] = "a validator's vote on block #" + h;
                      out["change"] = "vote signature corrupted";
+                     dbtx.commit();
+                     send(res, out);
+                     return;
+                 }
+
+                 if (kind == "zk_proof") {
+                     // Corrupts the stored ZK proof of an auditor that signed an on-chain transaction.
+                     Result a = db.exec(
+                         "SELECT a.id, a.zk_s FROM auditors a JOIN transactions t ON t.auditor_id = a.id "
+                         "WHERE t.status = 'confirmed' AND a.zk_s IS NOT NULL ORDER BY t.block_height DESC LIMIT 1");
+                     if (a.rows() == 0) throw HttpError(409, "mine a block that contains a transaction first");
+                     std::string aid = a.str(0, "id"), zs = a.str(0, "zk_s");
+                     db.exec("INSERT INTO tamper_log (kind, target, original_text) VALUES ($1,$2,$3)", {kind, aid, zs});
+                     std::string forged = zs;
+                     forged[0] = forged[0] == 'f' ? '0' : 'f';
+                     db.exec("UPDATE auditors SET zk_s = $1 WHERE id = $2::int", {forged, aid});
+                     out["target"] = "auditor #" + aid + "'s zero-knowledge proof";
+                     out["change"] = "proof response s altered: the auditor can no longer prove key possession";
+                     ctx.ledger.log_event("tamper", "Prueba ZK del auditor #" + aid + " manipulada");
+                     dbtx.commit();
                      send(res, out);
                      return;
                  }
@@ -871,6 +1114,7 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
                      out["target"] = "block #" + h + " (intermediate)";
                      out["change"] = kind == "block_hash" ? "its stored hash was altered" : "its hash_anterior was altered";
                      ctx.ledger.log_event("tamper", "Bloque intermedio #" + h + " manipulado (" + kind + ")");
+                     dbtx.commit();
                      send(res, out);
                      return;
                  }
@@ -910,15 +1154,13 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
                              {wid});
                      out["target"] = "artifact of work item #" + wid;
                      out["change"] = "artifact bytes modified after approval";
-                 } else {
-                     throw HttpError(400,
-                                     "kind must be tx_decision | comment | artifact | validator_signature | "
-                                     "node_copy | reward_amount | intermediate_block | block_hash");
                  }
+                 dbtx.commit();
                  send(res, out);
              }));
 
     svr.Post("/api/demo/restore", wrap([&](const httplib::Request&, httplib::Response& res) {
+                 std::vector<std::string> node_targets;
                  Db::Transaction t(db);
                  Result r = db.exec("SELECT id, kind, target, original_text, original_bytes FROM tamper_log ORDER BY id DESC");
                  for (int i = 0; i < r.rows(); ++i) {
@@ -926,6 +1168,8 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
                      if (kind == "validator_signature") {
                          db.exec("UPDATE block_votes SET signature = $1 WHERE id = $2::bigint",
                                  {r.str(i, "original_text"), target});
+                     } else if (kind == "zk_proof") {
+                         db.exec("UPDATE auditors SET zk_s = $1 WHERE id = $2::int", {r.str(i, "original_text"), target});
                      } else if (kind == "reward_amount") {
                          db.exec("UPDATE pow_rewards SET confirmed = true WHERE height = $1::bigint", {target});
                      } else if (kind == "intermediate_block" || kind == "block_hash") {
@@ -933,8 +1177,7 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
                                      " = $1 WHERE height = $2::bigint",
                                  {r.str(i, "original_text"), target});
                      } else if (kind == "node_copy") {
-                         ctx.network.receive_chain(ctx.ledger, std::stoi(target), ctx.ledger.export_chain(),
-                                                   ctx.ledger.node_keys());
+                         node_targets.push_back(target);  // after the SQL restores are committed (see below)
                      } else if (kind == "tx_decision") {
                          std::string c = r.str(i, "original_text");
                          chain::TxFields f;
@@ -951,11 +1194,33 @@ void register_routes(httplib::Server& svr, AppContext& ctx) {
                  }
                  db.exec("DELETE FROM tamper_log");
                  t.commit();
-                 send(res, {{"restored", r.rows()}});
+                 // Only now is the reference chain whole again, so a corrupted node copy can be
+                 // resynced from it. Report any node that still refuses.
+                 json failures = json::array();
+                 if (!node_targets.empty()) {
+                     auto reference = ctx.ledger.export_chain();
+                     auto keys = ctx.ledger.node_keys();
+                     for (const auto& nt : node_targets) {
+                         int node = 0;
+                         try {
+                             node = std::stoi(nt);
+                         } catch (...) {
+                             continue;
+                         }
+                         auto o = ctx.network.receive_chain(ctx.ledger, node, reference, keys);
+                         if (!o.accepted) failures.push_back({{"node_id", node}, {"reason", o.reason}});
+                     }
+                 }
+                 send(res, {{"restored", r.rows()}, {"failed", failures}});
              }));
 
     svr.Post("/api/demo/reset", wrap([&](const httplib::Request&, httplib::Response& res) {
-                 if (ctx.consensus.running()) throw HttpError(409, "stop the consensus round first");
+                 // Reserve the coordinator: no round can start while the reset runs (and vice versa).
+                 if (!ctx.consensus.try_reserve()) throw HttpError(409, "stop the consensus round first");
+                 struct Release {
+                     ConsensusCoordinator& c;
+                     ~Release() { c.release_reservation(); }
+                 } release{ctx.consensus};
                  std::lock_guard<std::mutex> chain_lock(ctx.ledger.chain_mu);
                  Db::Transaction t(db);
                  db.exec("DELETE FROM tamper_log");

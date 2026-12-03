@@ -6,6 +6,7 @@
 std::vector<unsigned char> Result::bytea(int row, const char* col) const {
     size_t len = 0;
     unsigned char* raw = PQunescapeBytea(reinterpret_cast<const unsigned char*>(PQgetvalue(r_.get(), row, idx(col))), &len);
+    if (!raw) throw DbError(std::string("cannot decode bytea column ") + col);
     std::vector<unsigned char> out(raw, raw + len);
     PQfreemem(raw);
     return out;
@@ -66,11 +67,20 @@ void Db::connect(const std::string& conninfo) {
 Result Db::exec(const std::string& sql, const std::vector<Param>& params) {
     auto l = lock();
     if (!conn_) throw DbError("not connected");
-    if (PQstatus(conn_) != CONNECTION_OK) PQreset(conn_);
+    if (PQstatus(conn_) != CONNECTION_OK) {
+        // Reconnecting inside a transaction would silently drop its BEGIN and run the rest in
+        // autocommit (a partial commit): fail the transaction instead.
+        if (tx_depth_ > 0) throw DbError("connection to postgres lost during a transaction");
+        PQreset(conn_);
+    }
 
     std::vector<const char*> values;
     std::vector<int> lengths, formats;
     for (const auto& p : params) {
+        // Text parameters are C strings to libpq: a NUL byte would silently truncate the value, so
+        // what is stored would differ from what was hashed/signed. Refuse it.
+        if (p.value && !p.binary && p.value->find('\0') != std::string::npos)
+            throw DbError("text parameter contains a NUL byte", "22021");
         values.push_back(p.value ? p.value->data() : nullptr);
         lengths.push_back(p.value ? static_cast<int>(p.value->size()) : 0);
         formats.push_back(p.binary ? 1 : 0);
@@ -80,14 +90,17 @@ Result Db::exec(const std::string& sql, const std::vector<Param>& params) {
     ExecStatusType st = PQresultStatus(r);
     if (st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK) {
         std::string msg = PQresultErrorMessage(r);
+        const char* state = PQresultErrorField(r, PG_DIAG_SQLSTATE);
+        std::string sqlstate = state ? state : "";
         PQclear(r);
-        throw DbError(msg);
+        throw DbError(msg, sqlstate);
     }
     return Result(r);
 }
 
 void Db::exec_script(const std::string& sql) {
     auto l = lock();
+    if (!conn_) throw DbError("not connected");
     PGresult* r = PQexec(conn_, sql.c_str());
     ExecStatusType st = PQresultStatus(r);
     std::string msg = PQresultErrorMessage(r);
@@ -95,10 +108,14 @@ void Db::exec_script(const std::string& sql) {
     if (st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK) throw DbError(msg);
 }
 
-Db::Transaction::Transaction(Db& db) : db_(db), lock_(db.lock()) { db_.exec("BEGIN"); }
+Db::Transaction::Transaction(Db& db) : db_(db), lock_(db.lock()) {
+    db_.exec("BEGIN");
+    ++db_.tx_depth_;
+}
 
 Db::Transaction::~Transaction() {
     if (!done_) {
+        --db_.tx_depth_;
         try {
             db_.exec("ROLLBACK");
         } catch (...) {
@@ -107,6 +124,7 @@ Db::Transaction::~Transaction() {
 }
 
 void Db::Transaction::commit() {
-    db_.exec("COMMIT");
+    --db_.tx_depth_;
     done_ = true;
+    db_.exec("COMMIT");
 }

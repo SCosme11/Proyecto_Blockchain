@@ -33,7 +33,7 @@ tal como exige la sección 6 de la guía.
 
 El dominio de la aplicación (un \emph{ledger} de responsabilidad sobre trabajo de agentes de IA) se conserva como la fuente
 de las transacciones que entran a los bloques; no se agregó un sistema de transferencias emisor/receptor/monto con saldo
-transferible, por las razones que se justifican en la Sección~5.
+transferible, por las razones que se justifican en la Sección~\ref{sec:decisiones}.
 
 \section{Estructura común a ambas versiones}
 Un bloque se serializa de forma canónica (orden fijo de campos, separados por \texttt{|}) antes de hashearse, para que el
@@ -158,7 +158,45 @@ pool agotado'') en a lo más $N$ pasos si nunca se acepta un bloque antes. $\bla
 Este es precisamente el caso de la sección 5 ``todos los validadores castigados hasta quedar sin saldo'': el sistema
 termina con un mensaje claro en vez de ciclar indefinidamente.
 
-\section{Decisiones de diseño}
+\section{Técnica adicional: prueba de conocimiento cero}
+Un revisor se identifica en la cadena por la huella de su llave pública $Q=d\,G$ (P-256, orden $n$). Sin más, cualquiera podría
+registrar como propia una llave pública copiada de otra persona. Por eso el registro exige una \textbf{prueba de conocimiento cero}
+(\emph{zero-knowledge proof of knowledge}) de $d$: el protocolo de Schnorr, hecho no interactivo con Fiat--Shamir
+(\texttt{backend/src/zk.cpp}, \texttt{frontend/src/zk.ts}, \texttt{scripts/zk.mjs}):
+\[
+k\xleftarrow{\$}[1,n-1],\quad R=k\,G,\quad c=\mathrm{SHA256}(\texttt{dominio}\,|\,Q\,|\,R\,|\,\text{ctx}) \bmod n,\quad s=k+c\,d \bmod n .
+\]
+El nodo acepta $(R,s)$ si y solo si $R$ está en la curva y no es el punto al infinito, $1\le s<n$ y $s\,G = R + c\,Q$.
+\begin{prop}[Completitud] Si el revisor conoce $d$, entonces $s\,G=(k+cd)\,G=k\,G+c\,(d\,G)=R+c\,Q$ y la prueba siempre se acepta. \end{prop}
+\begin{prop}[Solidez especial] Dos transcripciones aceptadas $(R,c_1,s_1)$ y $(R,c_2,s_2)$ con $c_1\ne c_2$ permiten extraer
+$d=(s_1-s_2)(c_1-c_2)^{-1}\bmod n$. Por lo tanto, quien convence al verificador con probabilidad no despreciable \emph{conoce} $d$;
+falsificar sin $d$ equivale a resolver el logaritmo discreto en P-256 ($\approx 2^{128}$ operaciones). \end{prop}
+\begin{prop}[Conocimiento cero, verificador honesto] Sin conocer $d$, un simulador elige $c,s$ uniformes y define $R=s\,G-c\,Q$.
+La terna $(R,c,s)$ tiene exactamente la misma distribución que una real (en ambas, $s$ es uniforme y $R$ queda determinado por
+$c$ y $s$), así que la prueba no revela nada sobre $d$ más allá de que el revisor la conoce. \end{prop}
+Con Fiat--Shamir el reto $c$ sale de un hash (modelo de oráculo aleatorio). El contexto
+$\text{ctx}=\texttt{register|nombre|reto}$ (o \texttt{login|id|reto} para la verificación de identidad) incluye un
+\textbf{reto de 256 bits emitido por el servidor, de un solo uso y con vigencia de 5 minutos}: una prueba capturada no se puede
+reutilizar (\emph{replay}) ni trasladar a otro nombre o propósito. La prueba se guarda con el auditor y
+\texttt{Ledger::check\_block} la \textbf{re-verifica para cada transacción}, de modo que forma parte de \texttt{GET /api/chain/verify}
+y de la validación que hace cada nodo de su copia. La demostración incluye una prueba honesta (aceptada), una con $s$ alterado
+(rechazada) y la manipulación de una prueba guardada (la cadena deja de verificar).
+
+\section{Salvaguarda de las llaves privadas}
+\textbf{Nodos.} La llave privada ECDSA de cada nodo se guarda en Postgres \emph{solo cifrada}:
+$K=\mathrm{scrypt}(\text{passphrase},\text{sal}_{128},N=2^{15},r=8,p=1)$ y $\mathrm{AES\text{-}256\text{-}GCM}_K(\text{PEM})$ con un IV
+aleatorio de 96 bits. scrypt requiere $\approx32$\,MiB y $\approx0.1$\,s por intento, lo que encarece la búsqueda exhaustiva
+de la frase, y la etiqueta GCM de 128 bits detecta una frase incorrecta o un texto cifrado alterado. La frase
+(\texttt{NODE\_KEY\_PASSPHRASE}, mínimo 12 caracteres) se lee del entorno o se pide sin eco al iniciar. Nunca está en el código
+ni en la base de datos. Las llaves descifradas viven solo en memoria. Una base de datos anterior se migra al iniciar:
+se cifra cada llave y se \emph{elimina} la columna en texto plano.
+
+\textbf{Revisores.} En el navegador, la llave se cifra con AES-256-GCM bajo una llave derivada de la contraseña del revisor
+(PBKDF2-SHA-256, 600\,000 iteraciones, sal aleatoria); IndexedDB guarda únicamente el texto cifrado. Para firmar (o para
+generar la prueba de conocimiento cero), la contraseña la descifra en una \texttt{CryptoKey} \emph{no extraíble}, que se usa una sola vez.
+El servidor nunca recibe la llave privada.
+
+\section{Decisiones de diseño}\label{sec:decisiones}
 \textbf{Sin saldo transferible ni doble gasto.} El dominio de la aplicación (responsabilidad sobre trabajo de IA) no
 necesita mover valor entre cuentas; \texttt{stake} (lo apostable) y \texttt{saldo} (recompensas acreditadas: PoW a las 6
 confirmaciones, PoS al aceptar el bloque) son contadores internos que nunca se transfieren entre nodos. Los casos de la guía
@@ -175,6 +213,29 @@ congelada, suma igual al total, umbral $\ge 2/3$) son una función pura probada 
 dependen únicamente de datos ya en la cadena (\texttt{hash\_anterior}, \texttt{altura}, \texttt{intento}) más la tabla de
 apuestas vigente; dado el mismo estado inicial, la simulación es reproducible, lo que facilita depuración y evaluación tal
 como pide la guía.
+
+\section{Auditoría de código con IA}
+Con todo implementado se auditó el repositorio completo con Claude Code (modelo Claude Opus 5.5). Se lanzaron tres agentes revisores en
+paralelo, de solo lectura, con la \emph{misma} instrucción base y un alcance distinto cada uno: núcleo C++ y consenso; API,
+base de datos y arranque; frontend y scripts. Se les pidió buscar vulnerabilidades, procedimientos incompletos, errores de lógica,
+manejo deficiente de errores y código muerto o duplicado, citando \texttt{archivo:línea}. La instrucción exacta está en
+\texttt{docs/auditoria\_ia/PROMPT.md} y las respuestas, sin editar, en \texttt{docs/auditoria\_ia/respuestas/}.
+
+Se reportaron 63 hallazgos (2 de severidad alta). Se corrigieron 53, se corrigieron en parte 8 (justificando el resto) y se
+justificaron 2 sin cambio. \texttt{docs/auditoria\_ia/README.md} resuelve cada uno. Los más relevantes fueron:
+\begin{itemize}
+\item \textbf{Metadatos PoS sin firmar.} Ningún hash ni firma cubría el snapshot de stake, el intento ni el peso de los votos,
+de modo que podían reescribirse. Ahora el proponente y cada votante firman mensajes con separación de dominio
+(\texttt{propose|v1|\ldots}, \texttt{vote|v1|\ldots}) que comprometen la raíz del snapshot, el intento y el total.
+\item \textbf{Bytes NUL.} libpq corta los parámetros de texto en el primer NUL, así que una transacción firmada válida se
+guardaba alterada. Ahora se rechazan en la API y en la capa de base de datos.
+\item \textbf{Superficie HTTP.} Se quitó CORS, todo POST exige \texttt{Content-Type: application/json}, el \texttt{Host} se
+valida contra DNS rebinding, se limitan los streams SSE y los enteros se validan por rango.
+\item \textbf{Validación de la cadena.} Ahora se rechazan las transacciones duplicadas dentro de un bloque y entre bloques,
+un génesis no canónico, los timestamps futuros o que retroceden y las codificaciones no canónicas de llaves y pruebas ZK.
+\end{itemize}
+Tras las correcciones se volvieron a ejecutar \texttt{ledger\_selftest}, \texttt{e2e.mjs} y \texttt{casos.mjs} (con casos nuevos para
+cada corrección de la API), y todas las pruebas pasan.
 
 \section{Casos contemplados y pruebas}
 La tabla siguiente resume cómo se cubre la lista mínima de casos de la sección 5 de la guía.
@@ -196,6 +257,11 @@ PoS & Apuesta $>$ saldo, cero, negativa o no numérica; stake bloqueado durante 
 acepta) y un voto menos (sin quórum, sin castigos); voto de no-validador (403) y doble voto (409); proponente deshonesto con
 reglas A y B y nuevo sorteo; todos castigados hasta quedar sin saldo; semilla reproducible; fases de la máquina de estados;
 recompensa PoS. \\
+Conocimiento cero & Registro sin prueba, con prueba de \emph{otra} llave, con $s$ alterado, con reto reutilizado o ligado a otro
+nombre, o con tipos inválidos: 400; suplantar a un auditor en la verificación de identidad: rechazada; prueba guardada manipulada:
+\texttt{verify} marca el bloque (\texttt{e2e.mjs}). Completitud, solidez, punto fuera de la curva y $s=0$ en \texttt{ledger\_selftest}. \\
+Llaves & Frase incorrecta $\to$ el servidor no arranca; blob cifrado alterado $\to$ rechazado por la etiqueta GCM
+(\texttt{ledger\_selftest}); migración de llaves en texto plano. \\
 Aplicación & Reinicio de la simulación (409 a mitad de ronda, correcto entre rondas), dos pestañas iniciando ronda a la vez (una
 gana, la otra 409), recarga a mitad de ronda (el estado vive en el servidor), nodo corrupto que rechaza bloques y bitácora
 unificada de eventos. \\

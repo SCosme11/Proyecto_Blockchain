@@ -17,8 +17,6 @@ int64_t now_ms() {
 
 namespace {
 
-constexpr int kMinMiners = 10;  // the guide: between 10 and 20 miners
-
 uint64_t fnv1a(const std::string& s) {
     uint64_t h = 1469598103934665603ULL;
     for (unsigned char ch : s) {
@@ -49,14 +47,28 @@ ConsensusCoordinator::~ConsensusCoordinator() {
     if (worker_.joinable()) worker_.join();
 }
 
-bool ConsensusCoordinator::start(const ConsensusParams& p, std::string& err, int& status) {
+bool ConsensusCoordinator::try_reserve() {
     std::lock_guard<std::mutex> g(mu_);
+    bool expected = false;
+    return !running_.load() && starting_.compare_exchange_strong(expected, true);
+}
+
+void ConsensusCoordinator::release_reservation() { starting_ = false; }
+
+bool ConsensusCoordinator::start(const ConsensusParams& p, std::string& err, int& status) {
+    // Lock order is db -> mu_: everything that touches the database below runs WITHOUT mu_. The
+    // `starting_` reservation (taken atomically with the running_ check) keeps a second start(),
+    // or a demo reset, out while this one prepares the round.
     status = 409;
-    if (running_.load()) {
+    if (!try_reserve()) {
         err = "a consensus round is already running";
         return false;
     }
-    if (worker_.joinable()) worker_.join();
+    struct Reservation {
+        ConsensusCoordinator& c;
+        ~Reservation() { c.release_reservation(); }
+    } reservation{*this};
+    if (worker_.joinable()) worker_.join();  // the previous round has finished (running_ is false)
     status = 400;
     if (p.mode != "pow" && p.mode != "pos") {
         err = "mode must be 'pow' or 'pos'";
@@ -92,8 +104,8 @@ bool ConsensusCoordinator::start(const ConsensusParams& p, std::string& err, int
         err = "no active (non-slashed) nodes available: reset the simulation or use punishment rule B";
         return false;
     }
-    if (p.mode == "pow" && static_cast<int>(eligible.size()) < kMinMiners) {
-        err = "solo quedan " + std::to_string(eligible.size()) + " mineros elegibles (< " + std::to_string(kMinMiners) +
+    if (p.mode == "pow" && static_cast<int>(eligible.size()) < chain::kMinNodes) {
+        err = "solo quedan " + std::to_string(eligible.size()) + " mineros elegibles (< " + std::to_string(chain::kMinNodes) +
               "): hay nodos inhabilitados por castigo; reinicia la simulación";
         return false;
     }
@@ -158,7 +170,7 @@ bool ConsensusCoordinator::start(const ConsensusParams& p, std::string& err, int
             s->node = n;
             auto it = p.bets.find(n.name);
             if (it != p.bets.end()) s->bet = it->second;
-            else s->bet = std::max<int64_t>(1, (n.stake * p.bet_pct + 99) / 100);
+            else s->bet = std::max<int64_t>(1, static_cast<int64_t>((static_cast<__int128>(n.stake) * p.bet_pct + 99) / 100));
             locks[n.id] = s->bet;
             voters.push_back(std::move(s));
         }
@@ -166,8 +178,14 @@ bool ConsensusCoordinator::start(const ConsensusParams& p, std::string& err, int
 
     BlockRow tip = ledger_.tip();
     network_.sync_registry(ledger_, node_rows);
-    if (!locks.empty()) ledger_.lock_bets(locks);
+    // Re-checked atomically against the current stake: the bet must still be covered when it is
+    // locked, not only when it was validated above (a concurrent unstake cannot slip in between).
+    if (!locks.empty() && !ledger_.lock_bets(locks, err)) {
+        status = 409;
+        return false;
+    }
 
+    std::lock_guard<std::mutex> g(mu_);
     mode_ = p.mode;
     punishment_rule_ = p.punishment_rule;
     alpha_ = p.alpha;
@@ -196,12 +214,49 @@ bool ConsensusCoordinator::start(const ConsensusParams& p, std::string& err, int
     phase_ = p.mode == "pos" ? "APUESTAS" : "MINANDO";
     phase_log_.push_back({{"phase", phase_}, {"at_ms", 0}});
     running_ = true;
-    if (p.mode == "pow")
-        worker_ = std::thread([this, d = p.difficulty_hex_zeros] { run_pow(d); });
-    else
-        worker_ = std::thread([this, a = p.abstain_count] { run_pos(a); });
+    try {
+        if (p.mode == "pow")
+            worker_ = std::thread([this, d = p.difficulty_hex_zeros] { run_pow(d); });
+        else
+            worker_ = std::thread([this, a = p.abstain_count] { run_pos(a); });
+    } catch (const std::system_error& e) {
+        running_ = false;
+        if (!locks.empty()) ledger_.release_all_locks();
+        status = 503;
+        err = std::string("could not start the round thread: ") + e.what();
+        return false;
+    }
     return true;
 }
+
+void ConsensusCoordinator::record_round(const std::string& mode, int attempt, const std::string& proposer,
+                                        const json& participants, int64_t quorum, int64_t total, int64_t duration,
+                                        const std::string& outcome) {
+    try {
+        db_.exec(
+            "INSERT INTO consensus_rounds (mode, attempt, proposer, participants, quorum_stake, total_stake, "
+            "duration_ms, outcome) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+            {mode, attempt, proposer.empty() ? Param(std::nullopt) : Param(proposer), participants.dump(), quorum, total,
+             duration, outcome});
+    } catch (...) {
+        // Bookkeeping only: never let it turn a finished round into a crash.
+    }
+}
+
+namespace {
+// Joins every thread on scope exit; if creating one of them failed, tells the others to stop first
+// (destroying a joinable std::thread would call std::terminate and take the whole server down).
+struct ThreadGroup {
+    std::vector<std::thread> threads;
+    std::atomic<bool>& stop;
+    bool complete = false;
+    ~ThreadGroup() {
+        if (!complete) stop = true;
+        for (auto& t : threads)
+            if (t.joinable()) t.join();
+    }
+};
+}  // namespace
 
 void ConsensusCoordinator::stop() {
     stop_ = true;
@@ -252,7 +307,8 @@ bool ConsensusCoordinator::submit_vote(const std::string& validator, const std::
         int st = slot->state.load();
         if (!slot->abstain || st == PosVoted || st == PosAgainst || external_votes_.count(validator))
             return fail(409, "'" + validator + "' ya emitió su voto: el doble voto se rechaza", true);
-        if (st == PosAbstained) return fail(409, "la ventana de votación de '" + validator + "' ya cerró", true);
+        if (st == PosAbstained || now_ms() >= vote_deadline_ms_)
+            return fail(409, "la ventana de votación de '" + validator + "' ya cerró", true);
         external_votes_[validator] = vote;
         status = 200;
         message = "voto '" + vote + "' de " + validator + " recibido";
@@ -267,12 +323,15 @@ bool ConsensusCoordinator::submit_vote(const std::string& validator, const std::
 
 void ConsensusCoordinator::mine(MinerSlot* slot, int miner_index, int n, chain::BlockHeader header,
                                  int difficulty_hex_zeros) {
+    // Attempt budget per miner: 8x the expected work 16^d spread over the n miners (the chance that
+    // nobody finds a nonce is then ~e^-8), never below 2M. A user can always cancel with stop().
+    double expected = std::pow(16.0, difficulty_hex_zeros);
+    const uint64_t kMaxAttempts = std::max<uint64_t>(2'000'000, static_cast<uint64_t>(8.0 * expected / std::max(1, n)));
     slot->state = PowMining;
     // The header hashed here must be byte-for-byte identical to the one the sealed block will
     // store (canonical_header includes `proposer`), otherwise the nonce found during the search
     // would not actually satisfy the difficulty target of the final, committed header.
     header.proposer = slot->node.name;
-    const uint64_t kMaxAttempts = 2'000'000;  // safety cap: "no se resuelve en tiempo razonable"
     uint64_t nonce = static_cast<uint64_t>(miner_index);
     for (uint64_t idx = 0; idx < kMaxAttempts; ++idx, nonce += static_cast<uint64_t>(n)) {
         if (found_.load(std::memory_order_relaxed) || stop_.load(std::memory_order_relaxed)) {
@@ -322,12 +381,14 @@ void ConsensusCoordinator::run_pow(int difficulty_hex_zeros) {
         }
 
         int n = static_cast<int>(miners_.size());
-        std::vector<std::thread> threads;
-        for (size_t i = 0; i < miners_.size(); ++i)
-            threads.emplace_back([this, slot = miners_[i].get(), i, n, hdr, difficulty_hex_zeros] {
-                mine(slot, static_cast<int>(i), n, hdr, difficulty_hex_zeros);
-            });
-        for (auto& t : threads) t.join();
+        {
+            ThreadGroup group{{}, stop_};
+            for (size_t i = 0; i < miners_.size(); ++i)
+                group.threads.emplace_back([this, slot = miners_[i].get(), i, n, hdr, difficulty_hex_zeros] {
+                    mine(slot, static_cast<int>(i), n, hdr, difficulty_hex_zeros);
+                });
+            group.complete = true;
+        }
 
         // Tie-break: if more than one miner found a valid nonce in this round, the smallest
         // nonce wins -- well-defined because disjoint residue classes mean no two miners can
@@ -342,22 +403,24 @@ void ConsensusCoordinator::run_pow(int difficulty_hex_zeros) {
         int64_t duration = now_ms() - started_ms_;
         json participants = json::array();
         for (auto& m : miners_)
+            // PoW has no stake weight: `stake` is 0 and the hashing effort goes in its own field.
             participants.push_back({{"validator", m->node.name},
-                                    {"stake", static_cast<int64_t>(m->attempts.load())},
+                                    {"stake", 0},
+                                    {"attempts", static_cast<int64_t>(m->attempts.load())},
                                     {"vote", (winner == m.get()) ? "yes" : "absent"}});
 
-        if (!winner) {
-            db_.exec(
-                "INSERT INTO consensus_rounds (mode, attempt, proposer, participants, quorum_stake, total_stake, "
-                "duration_ms, outcome) VALUES ('pow',0,NULL,$1,0,0,$2,'no_quorum')",
-                {participants.dump(), duration});
+        if (!winner && stop_.load()) {
+            record_round("pow", 0, "", participants, 0, 0, duration, "cancelled");
+            result = {{"outcome", "cancelled"}, {"error", "ronda cancelada antes de encontrar un nonce válido"}};
+        } else if (!winner) {
+            record_round("pow", 0, "", participants, 0, 0, duration, "no_quorum");
             result = {{"outcome", "no_quorum"}, {"error", "ningún minero encontró un nonce válido (límite de intentos alcanzado)"}};
         } else {
             chain::BlockHeader whdr = hdr;
             whdr.proposer = winner->node.name;
             whdr.nonce = winner->winning_nonce;
             std::string hash = chain::block_hash(whdr);
-            std::string sig = crypto::sign_p256(winner->node.private_key_pem, hash);
+            std::string sig = crypto::sign_p256(winner->node.private_key_pem, chain::proposal_message(hash, "pow", "", 0, 0));
 
             BlockRow b;
             b.header = whdr;
@@ -368,14 +431,24 @@ void ConsensusCoordinator::run_pow(int difficulty_hex_zeros) {
             b.total_stake = 0;
             b.tx_count = static_cast<int>(txs.size());
             json round = {{"participants", participants}, {"duration_ms", duration}};
+            bool committed = false;
             try {
                 ledger_.commit_block(b, txs, {}, 0, {}, round);
-                publish_block({b, txs, {}, {}, 0});
+                committed = true;
                 result = {{"outcome", "sealed"},     {"proposer", winner->node.name},
                           {"height", b.header.height}, {"hash", b.hash},
                           {"nonce", whdr.nonce},        {"tx_count", b.tx_count}};
             } catch (const std::exception& e) {
+                record_round("pow", 0, winner->node.name, participants, 0, 0, duration, "rejected");
                 result = {{"outcome", "rejected"}, {"proposer", winner->node.name}, {"error", e.what()}};
+            }
+            // The block is on the chain either way: a broadcast/log failure must not report it as rejected.
+            if (committed) {
+                try {
+                    publish_block({b, txs, {}, {}, 0});
+                } catch (const std::exception& e) {
+                    result["broadcast_error"] = e.what();
+                }
             }
         }
     } catch (const std::exception& e) {
@@ -391,12 +464,13 @@ void ConsensusCoordinator::run_pow(int difficulty_hex_zeros) {
 
 // ---------------------------------------------------------------- PoS ----------------------
 
-void ConsensusCoordinator::cast_vote(VoterSlot* slot, std::string block_hash, std::string proposer_sig,
-                                      std::string proposer_pubkey, int64_t window_deadline_ms) {
+void ConsensusCoordinator::cast_vote(VoterSlot* slot, std::string block_hash, std::string proposal_msg,
+                                      std::string proposer_sig, std::string proposer_pubkey, std::string snap_root,
+                                      int attempt, int64_t total_stake, int64_t window_deadline_ms) {
     slot->state = PosVoting;
     // An honest validator checks the proposal before voting: if the proposer's signature does
     // not verify (a dishonest proposal), it votes NO.
-    if (!crypto::verify_p256(proposer_pubkey, block_hash, proposer_sig)) {
+    if (!crypto::verify_p256(proposer_pubkey, proposal_msg, proposer_sig)) {
         slot->state = PosAgainst;
         return;
     }
@@ -408,8 +482,10 @@ void ConsensusCoordinator::cast_vote(VoterSlot* slot, std::string block_hash, st
     bool vote_yes = !slot->abstain;
     if (slot->abstain) {
         // Simulated non-responsive validator: it stays silent unless an external vote arrives
-        // before the voting window closes.
-        while (!stop_.load() && now_ms() < window_deadline_ms) {
+        // before the voting window closes. The final check and the state change happen under the
+        // same lock as submit_vote, so an accepted external vote is never lost.
+        for (;;) {
+            bool closed = stop_.load() || now_ms() >= window_deadline_ms;
             {
                 std::lock_guard<std::mutex> g(mu_);
                 auto it = external_votes_.find(slot->node.name);
@@ -421,6 +497,10 @@ void ConsensusCoordinator::cast_vote(VoterSlot* slot, std::string block_hash, st
                     vote_yes = true;
                     break;
                 }
+                if (closed) {
+                    slot->state = PosAbstained;
+                    return;
+                }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
@@ -429,7 +509,8 @@ void ConsensusCoordinator::cast_vote(VoterSlot* slot, std::string block_hash, st
         slot->state = PosAbstained;
         return;
     }
-    std::string sig = crypto::sign_p256(slot->node.private_key_pem, block_hash);
+    std::string sig = crypto::sign_p256(
+        slot->node.private_key_pem, chain::vote_message(block_hash, slot->node.name, slot->bet, snap_root, attempt, total_stake));
     {
         std::lock_guard<std::mutex> g(mu_);
         slot->signature = sig;
@@ -482,6 +563,7 @@ void ConsensusCoordinator::run_pos(int abstain_count) {
             }
             if (pool.empty() || total <= 0) {
                 set_phase("RECHAZADO");
+                record_round("pos", attempt, "", json::array(), 0, 0, now_ms() - started_ms_, "no_quorum");
                 result = {{"outcome", "no_quorum"}, {"error", "se agotó el conjunto de validadores sin sellar el bloque"}};
                 break;
             }
@@ -520,8 +602,14 @@ void ConsensusCoordinator::run_pos(int abstain_count) {
             std::string block_hash = chain::block_hash(hdr);
 
             bool dishonest = proposer_slot->node.dishonest;
-            std::string proposer_sig = crypto::sign_p256(
-                proposer_slot->node.private_key_pem, dishonest ? block_hash + "|corrupted" : block_hash);
+            std::string snap_root = chain::snapshot_root(stake_snapshot);
+            std::string proposal_msg = chain::proposal_message(block_hash, "pos", snap_root, attempt, total);
+            std::string proposer_sig =
+                crypto::sign_p256(proposer_slot->node.private_key_pem, dishonest ? proposal_msg + "|corrupted" : proposal_msg);
+            // The proposer's own vote is a separate signature (a proposal is never reused as a vote).
+            std::string proposer_vote_sig = crypto::sign_p256(
+                proposer_slot->node.private_key_pem,
+                chain::vote_message(block_hash, proposer_name, proposer_slot->bet, snap_root, attempt, total));
 
             {
                 std::lock_guard<std::mutex> g(mu_);
@@ -542,14 +630,23 @@ void ConsensusCoordinator::run_pos(int abstain_count) {
                 }
             }
 
+            int64_t window_deadline = now_ms() + vote_window_ms_ + 300;  // + the longest simulated answer delay
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                vote_deadline_ms_ = window_deadline;
+            }
             set_phase("VOTACION");
-            int64_t window_deadline = now_ms() + vote_window_ms_;
-            std::vector<std::thread> threads;
-            for (auto* v : pool)
-                if (v != proposer_slot)
-                    threads.emplace_back([this, v, block_hash, proposer_sig, pk = proposer_slot->node.public_key_spki,
-                                          window_deadline] { cast_vote(v, block_hash, proposer_sig, pk, window_deadline); });
-            for (auto& t : threads) t.join();
+            {
+                ThreadGroup group{{}, stop_};
+                for (auto* v : pool)
+                    if (v != proposer_slot)
+                        group.threads.emplace_back([this, v, block_hash, proposal_msg, proposer_sig,
+                                                    pk = proposer_slot->node.public_key_spki, snap_root, attempt, total,
+                                                    window_deadline] {
+                            cast_vote(v, block_hash, proposal_msg, proposer_sig, pk, snap_root, attempt, total, window_deadline);
+                        });
+                group.complete = true;
+            }
 
             // `participants` must iterate `pool` in the exact same order as `stake_snapshot`
             // above (NOT proposer-first): `chain::select_proposer` is order-sensitive, and
@@ -569,7 +666,7 @@ void ConsensusCoordinator::run_pos(int abstain_count) {
                     // `votes` (using its existing block signature) -- otherwise check_block's
                     // recomputed sum of votes would never match `quorum`.
                     if (!dishonest) {
-                        votes.push_back({v->node.id, v->node.name, proposer_sig, v->bet, ts});
+                        votes.push_back({v->node.id, v->node.name, proposer_vote_sig, v->bet, ts});
                         quorum += v->bet;
                     }
                     continue;
@@ -601,9 +698,10 @@ void ConsensusCoordinator::run_pos(int abstain_count) {
                 b.total_stake = total;
                 b.tx_count = static_cast<int>(txs.size());
                 json round = {{"participants", participants}, {"duration_ms", duration}};
+                bool committed = false;
                 try {
                     ledger_.commit_block(b, txs, stake_snapshot, attempt, votes, round, cfg_.pos_reward);
-                    publish_block({b, txs, votes, stake_snapshot, attempt});
+                    committed = true;
                     round_log["outcome"] = "sealed";
                     set_phase("ACEPTADO");
                     reward_note = "Recompensa PoS: +" + std::to_string(cfg_.pos_reward) + " para " + proposer_name;
@@ -617,6 +715,7 @@ void ConsensusCoordinator::run_pos(int abstain_count) {
                               {"tx_count", b.tx_count},       {"attempts", attempt + 1},
                               {"reward", cfg_.pos_reward}};
                 } catch (const std::exception& e) {
+                    record_round("pos", attempt, proposer_name, participants, quorum, total, duration, "rejected");
                     round_log["outcome"] = "rejected";
                     set_phase("RECHAZADO");
                     {
@@ -625,6 +724,14 @@ void ConsensusCoordinator::run_pos(int abstain_count) {
                     }
                     result = {{"outcome", "rejected"}, {"proposer", proposer_name}, {"error", e.what()}};
                 }
+                // Already on the chain: a broadcast/log failure must not report the block as rejected.
+                if (committed) {
+                    try {
+                        publish_block({b, txs, votes, stake_snapshot, attempt});
+                    } catch (const std::exception& e) {
+                        result["broadcast_error"] = e.what();
+                    }
+                }
                 break;
             }
 
@@ -632,10 +739,16 @@ void ConsensusCoordinator::run_pos(int abstain_count) {
             if (!dishonest) {
                 // A genuinely valid proposal simply didn't gather enough participation this
                 // round (e.g. simulated abstentions) -- nothing to punish, the round just ends.
-                round_log["outcome"] = "no_quorum";
+                round_log["outcome"] = stop_.load() ? "cancelled" : "no_quorum";
+                record_round("pos", attempt, proposer_name, participants, quorum, total, duration,
+                             round_log["outcome"].get<std::string>());
                 {
                     std::lock_guard<std::mutex> g(mu_);
                     attempts_log_.push_back(round_log);
+                }
+                if (stop_.load()) {
+                    result = {{"outcome", "cancelled"}, {"error", "ronda cancelada durante la votación"}};
+                    break;
                 }
                 result = {{"outcome", "no_quorum"},
                           {"error", "quórum no alcanzado: " + std::to_string(quorum) + "/" +
@@ -645,10 +758,7 @@ void ConsensusCoordinator::run_pos(int abstain_count) {
 
             // Caught: the dishonest proposer is slashed and removed from the pool, then the
             // sorteo repeats with an incremented attempt ("intento") over the remainder.
-            db_.exec(
-                "INSERT INTO consensus_rounds (mode, attempt, proposer, participants, quorum_stake, total_stake, "
-                "duration_ms, outcome) VALUES ('pos',$1,$2,$3,$4,$5,$6,'rejected_retry')",
-                {attempt, proposer_name, participants.dump(), quorum, total, duration});
+            record_round("pos", attempt, proposer_name, participants, quorum, total, duration, "rejected_retry");
             round_log["outcome"] = "rejected_retry";
             {
                 std::lock_guard<std::mutex> g(mu_);
@@ -672,7 +782,8 @@ void ConsensusCoordinator::run_pos(int abstain_count) {
         }
         if (result.is_null()) {
             set_phase("RECHAZADO");
-            result = {{"outcome", "no_quorum"}, {"error", "round stopped"}};
+            record_round("pos", attempt_, "", json::array(), 0, 0, now_ms() - started_ms_, "cancelled");
+            result = {{"outcome", "cancelled"}, {"error", "ronda cancelada"}};
         }
     } catch (const std::exception& e) {
         result = {{"outcome", "error"}, {"error", e.what()}};

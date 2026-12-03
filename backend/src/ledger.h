@@ -19,12 +19,19 @@ struct TxRow {
     std::string auditor_spki;
     std::string auditor_name;
     int64_t work_item_id = 0;
+    // The auditor's zero-knowledge proof of possession of its private key, recorded at
+    // registration (see zk.h). Re-verified by check_block for every transaction.
+    std::string auditor_zk_R;
+    std::string auditor_zk_s;
+    std::string auditor_zk_context;
 };
 
 struct NodeRow {
     int id = 0;
     std::string name;
     std::string public_key_spki;
+    // Decrypted key, held ONLY in memory (from the Ledger's key vault). The database stores it
+    // encrypted (nodes.private_key_enc, see crypto::seal_secret). Never serialise this field.
     std::string private_key_pem;
     int64_t stake = 0;
     bool active = true;
@@ -73,8 +80,15 @@ struct ChainBlock {
 class Ledger {
 public:
     explicit Ledger(Db& db) : db_(db) {}
+    ~Ledger();
 
     void apply_schema(const std::string& path);
+
+    // Private-key safeguard. Must be called once at startup, after apply_schema and before any
+    // node is used: migrates any legacy plaintext `nodes.private_key_pem` to the encrypted
+    // `private_key_enc` column (then drops the plaintext column) and decrypts every node key into
+    // the in-memory vault. Throws if `passphrase` cannot decrypt the stored keys.
+    void unlock_node_keys(const std::string& passphrase);
     void ensure_genesis();
 
     BlockRow tip();
@@ -135,7 +149,10 @@ public:
     int64_t tip_height();
 
     // Bets (PoS): lock/release the part of each node's stake wagered in the running round.
-    void lock_bets(const std::map<int, int64_t>& bets);
+    // Locks every bet atomically, re-checking against the CURRENT stake (bet <= stake, node not
+    // slashed, nothing locked yet). All-or-nothing: returns false (err set) and locks nothing if any
+    // bet is no longer covered.
+    bool lock_bets(const std::map<int, int64_t>& bets, std::string& err);
     void release_all_locks();
 
     // Appends to the human-readable audit log shown in the UI.
@@ -152,12 +169,20 @@ public:
     std::mutex chain_mu;
 
 private:
+    NodeRow node_from_result(const Result& r, int i);
     std::vector<TxRow> block_txs(int64_t height);
     std::vector<VoteRow> block_votes(int64_t height);
     std::vector<chain::StakeEntry> round_stake_snapshot(int64_t block_height);
     int round_attempt(int64_t block_height);
     void mature_pow_rewards(int64_t current_height);
     Db& db_;
+
+    // Key vault: node name -> decrypted PEM. Only lives in this process's memory. The passphrase is
+    // kept because new nodes can be created on demand and their keys must be sealed with it; both
+    // are wiped (OPENSSL_cleanse) when the Ledger is destroyed.
+    std::mutex vault_mu_;
+    std::string passphrase_;
+    std::map<std::string, std::string> vault_;
 };
 
 BlockRow block_from_result(const Result& r, int row);

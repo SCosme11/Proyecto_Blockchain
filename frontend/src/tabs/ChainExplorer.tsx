@@ -11,6 +11,7 @@ const TAMPERS = [
   { kind: 'intermediate_block', label: "Alter an intermediate block's hash_anterior (whole chain must fail)" },
   { kind: 'block_hash', label: "Alter an intermediate block's stored hash" },
   { kind: 'reward_amount', label: 'Falsify a confirmed PoW reward' },
+  { kind: 'zk_proof', label: "Forge an auditor's zero-knowledge proof of key possession" },
 ] as const;
 
 export default function ChainExplorer() {
@@ -22,13 +23,19 @@ export default function ChainExplorer() {
 
   const status = new Map(verification?.blocks.map((b) => [b.height, b]) ?? []);
 
+  const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
   const toggle = async (h: number) => {
     if (open[h]) {
       const { [h]: _, ...rest } = open;
       setOpen(rest);
     } else {
-      const b = await api.block(h);
-      setOpen({ ...open, [h]: b });
+      try {
+        const b = await api.block(h);
+        setOpen((o) => ({ ...o, [h]: b }));
+      } catch (e) {
+        setMsg({ kind: 'err', text: `Cannot load block #${h}: ${errText(e)}` });
+      }
     }
   };
 
@@ -39,9 +46,11 @@ export default function ChainExplorer() {
       setVerification(v);
       setMsg(
         v.ok
-          ? { kind: 'ok', text: `✓ All ${v.height + 1} blocks verified: hashes, links, proposer selection, stake-weighted quorum, validator signatures, merkle roots, auditor signatures and off-chain artifacts.` }
+          ? { kind: 'ok', text: `✓ All ${v.height + 1} blocks verified: hashes, links, proposer selection, stake-weighted quorum, validator signatures, merkle roots, auditor signatures, auditor zero-knowledge proofs and off-chain artifacts.` }
           : { kind: 'err', text: `✗ Chain integrity broken at block #${v.first_bad_height}. Every later block is invalid too.` },
       );
+    } catch (e) {
+      setMsg({ kind: 'err', text: `Verification request failed: ${errText(e)}` });
     } finally {
       setBusy(false);
     }
@@ -55,13 +64,27 @@ export default function ChainExplorer() {
       setOpen({});
       reload();
     } catch (e) {
-      setMsg({ kind: 'err', text: e instanceof Error ? e.message : String(e) });
+      setMsg({ kind: 'err', text: errText(e) });
     }
   };
 
   const restore = async () => {
-    const r = await api.restore();
-    setMsg({ kind: 'ok', text: `Reverted ${r.restored} tamper edit(s).` });
+    try {
+      const r = await api.restore();
+      const failed = r.failed ?? [];
+      setMsg(
+        failed.length === 0
+          ? { kind: 'ok', text: `Reverted ${r.restored} tamper edit(s).` }
+          : {
+              kind: 'err',
+              text: `Reverted ${r.restored} edit(s), but ${failed.length} node copy(ies) still refuse the chain: ${failed
+                .map((f) => `#${f.node_id} (${f.reason})`)
+                .join(', ')}`,
+            },
+      );
+    } catch (e) {
+      setMsg({ kind: 'err', text: `Restore failed: ${errText(e)}` });
+    }
     setVerification(null);
     setOpen({});
     reload();

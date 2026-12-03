@@ -2,16 +2,18 @@ services:
   postgres:
     image: postgres:16-alpine
     container_name: ai_ledger_db
+    # Credentials come from the .env next to this file (cp .env.example .env). Postgres is published
+    # on loopback only, so it is not reachable from the rest of the network.
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: changeme
-      POSTGRES_DB: ai_ledger
+      POSTGRES_USER: ${PGUSER:-postgres}
+      POSTGRES_PASSWORD: ${PGPASSWORD:?set PGPASSWORD in .env (cp .env.example .env)}
+      POSTGRES_DB: ${PGDATABASE:-ai_ledger}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${PGPORT:-5432}:5432"
     volumes:
       - ai_ledger_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d ai_ledger"]
+      test: ["CMD-SHELL", "pg_isready -U ${PGUSER:-postgres} -d ${PGDATABASE:-ai_ledger}"]
       interval: 5s
       timeout: 5s
       retries: 10

@@ -1,7 +1,11 @@
 // End-to-end smoke test against a running node. Uses Node's WebCrypto — the same API the
 // browser uses — so it also proves browser signatures verify in the C++ backend.
-//   node scripts/e2e.mjs [http://127.0.0.1:8080]
-const BASE = process.argv[2] ?? 'http://127.0.0.1:8080';
+//   node scripts/e2e.mjs http://127.0.0.1:8081    (URL required; it wipes that node's demo data)
+import {
+  newKeyPair, prove, registerAuditor, hex, buildCanonical, baseUrlFromArgs, makeApi, installCrashSummary,
+} from './zk.mjs';
+
+const BASE = baseUrlFromArgs('e2e.mjs');
 const { subtle } = globalThis.crypto;
 
 let failures = 0;
@@ -9,22 +13,19 @@ const check = (ok, what, extra = '') => {
   console.log(`[${ok ? ' OK ' : 'FAIL'}] ${what}${extra ? '  ' + extra : ''}`);
   if (!ok) failures++;
 };
+installCrashSummary(() => failures);
 
-async function api(method, path, body) {
-  const res = await fetch(BASE + path, {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const json = await res.json().catch(() => null);
-  return { status: res.status, json };
-}
+const api = makeApi(BASE);
 
-const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
-const sha256hex = async (text) => hex(await subtle.digest('SHA-256', new TextEncoder().encode(text)));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-await api('POST', '/api/demo/reset');
+{
+  const r0 = await api('POST', '/api/demo/reset');
+  if (r0.status !== 200) {
+    console.error(`cannot reset the node (HTTP ${r0.status}: ${r0.json?.error ?? r0.raw}); is a round running?`);
+    process.exit(1);
+  }
+}
 
 // 1. Agent work in three confidence bands
 const submit = (name, metrics, type = 'code') =>
@@ -47,20 +48,30 @@ check(med.json?.category === 'MEDIUM', 'MEDIUM classification', med.json?.score)
 const queue = (await api('GET', '/api/review-queue')).json;
 check(queue.length === 1 && queue[0].id === med.json.id, 'only MEDIUM item is in the review queue');
 
-// 2. Auditor identity: P-256 key generated client-side, only the public key is sent
-const keys = await subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
-const spki = Buffer.from(await subtle.exportKey('spki', keys.publicKey)).toString('base64');
-const auditor = (await api('POST', '/api/auditors', { name: 'Test Auditor', public_key_spki: spki })).json;
-check(auditor?.fingerprint?.length === 64, 'auditor registered', auditor?.fingerprint?.slice(0, 16));
+// 2. Auditor identity: P-256 key generated client-side; the server receives the public key plus a
+//    zero-knowledge proof (Schnorr NIZK) that the caller holds the private key.
+const keys = await newKeyPair();
+const noProof = await api('POST', '/api/auditors', { name: 'No Proof', public_key_spki: keys.spki });
+check(noProof.status === 400, 'registration without ZK proof rejected', noProof.json?.error);
+const auditor = (await registerAuditor(api, 'Test Auditor', keys)).json;
+check(auditor?.fingerprint?.length === 64 && auditor?.zk?.verified, 'auditor registered with a valid ZK proof', auditor?.fingerprint?.slice(0, 16));
+{
+  const { challenge } = (await api('POST', '/api/zk/challenge')).json;
+  const login = await api('POST', `/api/auditors/${auditor.id}/prove`, {
+    zk_proof: { ...(await prove(keys, `login|${auditor.id}|${challenge}`)), challenge },
+  });
+  check(login.json?.valid === true, 'ZK identity proof accepted', login.json?.reason);
+  const replay = await api('POST', `/api/auditors/${auditor.id}/prove`, {
+    zk_proof: { ...(await prove(keys, `login|${auditor.id}|${challenge}`)), challenge },
+  });
+  check(replay.json?.valid === false, 'ZK challenge cannot be reused (replay)', replay.json?.reason);
+}
 
 // 3. Sign the canonical payload in "the browser"
 const item = queue[0];
 const comment = 'Reviewed diff and side effects; OK to ship.';
 const ts = Date.now();
-const canonical = [
-  'v1', item.id, item.work_hash, item.artifact_type, item.score, item.rules_hash,
-  'APPROVED', await sha256hex(comment), auditor.fingerprint, ts,
-].join('|');
+const canonical = await buildCanonical(item, 'APPROVED', comment, auditor.fingerprint, ts);
 const sig = hex(await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, keys.privateKey, new TextEncoder().encode(canonical)));
 
 // Negative: tampered canonical must be rejected
@@ -110,10 +121,7 @@ const med2 = await submit('agent-med-2', {
   self_confidence: 0.8, tests_passed_ratio: 0.9, lines_changed: 80, has_external_side_effects: true,
 });
 const ts2 = Date.now();
-const canonical2 = [
-  'v1', med2.json.id, med2.json.work_hash, med2.json.artifact_type, med2.json.score, med2.json.rules_hash,
-  'APPROVED', await sha256hex(comment), auditor.fingerprint, ts2,
-].join('|');
+const canonical2 = await buildCanonical(med2.json, 'APPROVED', comment, auditor.fingerprint, ts2);
 const sig2 = hex(await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, keys.privateKey, new TextEncoder().encode(canonical2)));
 await api('POST', '/api/transactions', {
   work_item_id: med2.json.id, auditor_id: auditor.id, decision: 'APPROVED', comment, timestamp_ms: ts2, signature: sig2, canonical: canonical2,
@@ -135,13 +143,13 @@ for (let i = 0; i < 300; i++) {
   if (!dSnap.running) break;
 }
 check(dSnap.result?.outcome === 'sealed', 'round still seals after a dishonest draw', dSnap.result?.outcome);
-check((dSnap.result?.attempts ?? 1) >= 1, 'sorteo attempt count recorded', dSnap.result?.attempts);
+// The dishonest proposer was drawn (it got slashed, below) and rejected, so a redraw happened.
+check((dSnap.result?.attempts ?? 0) >= 2, 'rejected proposal triggered a redraw (attempts >= 2)', dSnap.result?.attempts);
 const afterNodes = (await api('GET', '/api/nodes')).json;
 check(afterNodes.find((n) => n.id === richest.id)?.slashed, 'dishonest proposer got slashed', richest.name);
 
 // 4c. node_copy tamper: corrupts one node's own in-memory chain mirror, independent of the
 // reference ledger; it must come back in sync after a resync.
-const anyNode = afterNodes[0];
 const nc = await api('POST', '/api/demo/tamper', { kind: 'node_copy' });
 check(nc.status === 200, 'node_copy tamper applied', nc.json?.change);
 let syncStatus = (await api('GET', '/api/nodes/sync')).json;
@@ -154,7 +162,7 @@ check(syncStatus.every((s) => s.synced), 'all node mirrors back in sync after re
 let v = (await api('GET', '/api/chain/verify')).json;
 check(v.ok, 'chain verifies');
 
-for (const kind of ['tx_decision', 'comment', 'artifact', 'validator_signature']) {
+for (const kind of ['zk_proof', 'tx_decision', 'comment', 'artifact', 'validator_signature']) {
   await api('POST', '/api/demo/tamper', { kind });
   v = (await api('GET', '/api/chain/verify')).json;
   const bad = v.blocks.find((b) => !b.ok);
